@@ -39,3 +39,10 @@ is the Verifier's E9 run. Docker is not available in this environment.
 Every product loss equals the bench model's `plan` loss exactly. No rule-3/4 violation on any
 day, by the world's own slot-aware check. The baseline losses come from the bench model's
 `baseline` policy on the same quarters.
+
+## Rerun on 0dc9fdb product code (hub db38c77)
+
+The same setup as above, after 0dc9fdb changed `main.go` (empty ecosystem 422, yank day echo).
+Losses are identical to 368df13: 101 22,307,718 (0.418), 102 21,172,282 (0.394),
+103 18,836,416 (0.349), 201 largest 77,975,184 (0.299). The audit passes on all four. The
+slowest request is 0.214 s at default size and 0.303 s at the largest.
