@@ -1,0 +1,11 @@
+verification/
+bench/
+data/
+**/data/
+*.test
+**/*_test.go
+*.out
+coverage.*
+__pycache__/
+.pytest_cache/
+.git/
