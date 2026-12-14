@@ -21,3 +21,21 @@ each plan too.
 Plan time covers the Go policy alone, run in-process. On the held-out default seeds the Plan
 moves 30-45 % more deployments per quarter than the baseline from the same slot counts,
 because a shared slot pays for every deployment it closes something on.
+
+## End to end against the product 368df13
+
+`bench/e2e.py` plays world_2 quarters over HTTP against a local binary built from 368df13
+(`CGO_ENABLED=0 go build`), pinned to 2 CPUs with `taskset -c 0,1`, with a fresh `DATA_DIR`
+per quarter. `world_2.audit` runs at the end. Requests are sequential; the 50-in-flight burst
+is the Verifier's E9 run. Docker is not available in this environment.
+
+| Seed | Size | Product loss | §14 (stage-2) baseline loss | Ratio | Audit | Slowest request | Calls | Wall time |
+|---|---|---|---|---|---|---|---|---|
+| 101 | default | 22,307,718 | 53,325,461 | 0.418 | pass | 0.129 s | 6,171 | 47 s |
+| 102 | default | 21,172,282 | 53,676,761 | 0.394 | pass | 0.156 s | 6,328 | 49 s |
+| 103 | default | 18,836,416 | 53,979,363 | 0.349 | pass | 0.131 s | 6,331 | 47 s |
+| 201 | largest (300 dep, 180 d, 600 adv, 4 ecosystems) | 77,975,184 | 261,110,927 | 0.299 | pass | 0.320 s | 12,810 | 120 s |
+
+Every product loss equals the bench model's `plan` loss exactly. No rule-3/4 violation on any
+day, by the world's own slot-aware check. The baseline losses come from the bench model's
+`baseline` policy on the same quarters.
