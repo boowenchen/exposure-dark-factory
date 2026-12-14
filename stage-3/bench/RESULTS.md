@@ -29,5 +29,5 @@ windows).
 
 Times cover the Go policy alone, in process (n/m: not measured in that run). On every quarter
 Plan moves roughly twice as many deployment packages as the Baseline from the same slots.
-Every day's plan passed the world's stage-3 rule 3/4 check and `policy.Check`; no search hit
-its budget.
+Every day's plan passed the world's stage-3 rule 3/4 check and `policy.Check`; Check never reported an undecided (budget-exhausted) search. Whether Plan or
+Baseline searches hit the budget is not yet instrumented.
