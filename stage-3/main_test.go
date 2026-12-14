@@ -169,6 +169,36 @@ func TestStage3ExportImportPreservesAsOfHistory(t *testing.T) {
 	}
 }
 
+func BenchmarkCreateAdvisoryWithExposureHistory(b *testing.B) {
+	a := &app{s: emptyState()}
+	a.s.Highest = 1000
+	for i := 0; i < 300; i++ {
+		id := fmt.Sprintf("d%03d", i)
+		a.s.Deployments[id] = &deployment{ID: id, Packages: map[string]string{"plain/libz": "2.0.0"}}
+	}
+	closed := 10
+	a.s.ExposureHistory = make([]exposure, 100000)
+	for i := range a.s.ExposureHistory {
+		a.s.ExposureHistory[i] = exposure{DeploymentID: "d000", AdvisoryID: fmt.Sprintf("old-%d", i), OpenedDay: 0, FixBy: 30, ClosedDay: &closed}
+	}
+	body := []byte(`{"advisory_id":"NEW","package":"libz","ranges":[{"introduced":null,"fixed":"1.0.0"}],"severity":75,"likelihood":100,"day":1000}`)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var id string
+		if i == 0 {
+			id = "NEW"
+		} else {
+			id = fmt.Sprintf("N%d", i)
+		}
+		request := bytes.Replace(body, []byte(`"NEW"`), []byte(fmt.Sprintf(`%q`, id)), 1)
+		w := httptest.NewRecorder()
+		a.createAdvisory(w, request)
+		if w.Code != 201 {
+			b.Fatalf("create advisory: %d %s", w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestCanonicalJSONIgnoresWhitespaceAndObjectKeyOrder(t *testing.T) {
 	left, err := canonicalJSON([]byte(`{"package":"libz","version":"1.0.0","day":0}`))
 	if err != nil {
