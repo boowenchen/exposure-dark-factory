@@ -18,6 +18,7 @@ Readings (marked where the spec leaves room):
 from __future__ import annotations
 
 import copy
+import functools
 import itertools
 
 import vers
@@ -318,8 +319,7 @@ class Model3(Model2):
                     continue
                 best = min(len(s) for s in sets)
                 cand = [s for s in sets if len(s) == best]
-                if len(cand) > 1:
-                    ambiguous = True
+                cand.sort(key=functools.cmp_to_key(self._setcmp))   # ruling: (package, version) pairs in package order
                 per = {**per, dep: {**per.get(dep, {}), **cand[0]}}
                 added = True
                 break
@@ -328,6 +328,17 @@ class Model3(Model2):
         ups = [{"deployment_id": dep, "ecosystem": e, "package": p, "version": t}
                for dep in sorted(per) for (e, p), t in sorted(per[dep].items())]
         return ups, ambiguous
+
+    @staticmethod
+    def _setcmp(a, b):
+        ka, kb = sorted(a), sorted(b)
+        for x, y in zip(ka, kb):
+            if x != y:
+                return -1 if x < y else 1
+            c = vers.cmp(x[0], a[x], b[y])
+            if c:
+                return c
+        return 0
 
     def _sorted(self, eco, texts):
         out = []
