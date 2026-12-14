@@ -12,6 +12,28 @@ import (
 	"testing"
 )
 
+func TestViaRootlessCycleSerializesEmptyArrays(t *testing.T) {
+	a := &app{s: emptyState()}
+	a.s.ReleaseRecords = []releaseRecord{
+		{PackageKey: "wren/x", Version: "1.0.0", Requires: []requirementBody{{Package: "y"}}},
+		{PackageKey: "wren/y", Version: "1.0.0", Requires: []requirementBody{{Package: "x"}}},
+	}
+	byPackage := map[string][]releaseRecord{}
+	for _, rel := range a.s.ReleaseRecords {
+		byPackage[rel.PackageKey] = append(byPackage[rel.PackageKey], rel)
+	}
+	paths := a.viaMapFor(map[string]string{"wren/x": "1.0.0", "wren/y": "1.0.0"}, byPackage)
+	for _, pkg := range []string{"wren/x", "wren/y"} {
+		encoded, err := json.Marshal(paths[pkg])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(encoded) != "[]" {
+			t.Fatalf("via for %s = %s; want []", pkg, encoded)
+		}
+	}
+}
+
 func TestCanonicalJSONIgnoresWhitespaceAndObjectKeyOrder(t *testing.T) {
 	left, err := canonicalJSON([]byte(`{"package":"libz","version":"1.0.0","day":0}`))
 	if err != nil {

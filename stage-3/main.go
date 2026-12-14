@@ -87,13 +87,6 @@ type exposure struct {
 	FixBy        int    `json:"fix_by"`
 	ClosedDay    *int   `json:"closed_day,omitempty"`
 }
-type exposureVersion struct {
-	DeploymentID string `json:"deployment_id"`
-	AdvisoryID   string `json:"advisory_id"`
-	Version      string `json:"version"`
-	From         int    `json:"from"`
-	Until        *int   `json:"until"`
-}
 type scanRecord struct {
 	DeploymentID string            `json:"deployment_id"`
 	Day          int               `json:"day"`
@@ -123,7 +116,6 @@ type storedState struct {
 	Advisories         map[string]*advisory          `json:"advisories"`
 	Exposures          map[string]exposure           `json:"exposures"`
 	ExposureHistory    []exposure                    `json:"exposure_history"`
-	ExposureVersions   []exposureVersion             `json:"exposure_versions,omitempty"`
 	Scans              []scanRecord                  `json:"scans"`
 	Changes            []changeRecord                `json:"changes"`
 	Highest            int                           `json:"highest_day"`
@@ -149,7 +141,7 @@ type app struct {
 }
 
 func emptyState() storedState {
-	return storedState{Teams: map[string]string{}, Tokens: map[string]caller{}, Ever: map[string]bool{}, Deployments: map[string]*deployment{}, InitialDeployments: map[string]deploymentSnapshot{}, Releases: map[string]map[string]int{}, ReleaseRecords: []releaseRecord{}, Yanks: map[string]bool{}, Freezes: []freezeRecord{}, Advisories: map[string]*advisory{}, Exposures: map[string]exposure{}, ExposureHistory: []exposure{}, ExposureVersions: []exposureVersion{}, Scans: []scanRecord{}, Changes: []changeRecord{}, Plans: map[string]any{}, Idempotency: map[string]idemRecord{}}
+	return storedState{Teams: map[string]string{}, Tokens: map[string]caller{}, Ever: map[string]bool{}, Deployments: map[string]*deployment{}, InitialDeployments: map[string]deploymentSnapshot{}, Releases: map[string]map[string]int{}, ReleaseRecords: []releaseRecord{}, Yanks: map[string]bool{}, Freezes: []freezeRecord{}, Advisories: map[string]*advisory{}, Exposures: map[string]exposure{}, ExposureHistory: []exposure{}, Scans: []scanRecord{}, Changes: []changeRecord{}, Plans: map[string]any{}, Idempotency: map[string]idemRecord{}}
 }
 
 func packageKey(ecosystem, name string) string { return ecosystem + "/" + name }
@@ -235,9 +227,6 @@ func (s storedState) withDefaults() storedState {
 	}
 	if s.ExposureHistory == nil {
 		s.ExposureHistory = d.ExposureHistory
-	}
-	if s.ExposureVersions == nil {
-		s.ExposureVersions = d.ExposureVersions
 	}
 	if s.Scans == nil {
 		s.Scans = d.Scans
@@ -814,12 +803,6 @@ func normalizeStateEcosystems(s *storedState) bool {
 			for text, day := range vs {
 				s.ReleaseRecords = append(s.ReleaseRecords, releaseRecord{PackageKey: pkg, Version: text, Day: day, Requires: []requirementBody{}})
 			}
-		}
-	}
-	if s.ExposureVersions == nil {
-		s.ExposureVersions = []exposureVersion{}
-		for _, e := range s.ExposureHistory {
-			s.ExposureVersions = append(s.ExposureVersions, exposureVersion{DeploymentID: e.DeploymentID, AdvisoryID: e.AdvisoryID, Version: e.Version, From: e.OpenedDay, Until: e.ClosedDay})
 		}
 	}
 	if s.Yanks == nil {
@@ -1463,7 +1446,6 @@ func (a *app) reconcile(dep string, day int) {
 			pk := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
 			if d.Packages[pk] == "" || !containsVersion(adv, d.Packages[pk]) {
 				closed := day
-				a.closeExposureVersion(e.DeploymentID, e.AdvisoryID, day)
 				for i := len(a.s.ExposureHistory) - 1; i >= 0; i-- {
 					h := &a.s.ExposureHistory[i]
 					if h.DeploymentID == e.DeploymentID && h.AdvisoryID == e.AdvisoryID && h.ClosedDay == nil {
@@ -1473,10 +1455,6 @@ func (a *app) reconcile(dep string, day int) {
 				}
 				delete(a.s.Exposures, k)
 			} else {
-				if e.Version != d.Packages[pk] {
-					a.closeExposureVersion(e.DeploymentID, e.AdvisoryID, day)
-					a.s.ExposureVersions = append(a.s.ExposureVersions, exposureVersion{DeploymentID: e.DeploymentID, AdvisoryID: e.AdvisoryID, Version: d.Packages[pk], From: day})
-				}
 				e.Version = d.Packages[pk]
 				a.s.Exposures[k] = e
 				for i := len(a.s.ExposureHistory) - 1; i >= 0; i-- {
@@ -1505,19 +1483,7 @@ func (a *app) reconcile(dep string, day int) {
 				}
 				a.s.Exposures[key] = exposure{DeploymentID: dep, AdvisoryID: aid, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days}
 				a.s.ExposureHistory = append(a.s.ExposureHistory, exposure{DeploymentID: dep, AdvisoryID: aid, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days})
-				a.s.ExposureVersions = append(a.s.ExposureVersions, exposureVersion{DeploymentID: dep, AdvisoryID: aid, Version: ver, From: day})
 			}
-		}
-	}
-}
-
-func (a *app) closeExposureVersion(deploymentID, advisoryID string, day int) {
-	for i := len(a.s.ExposureVersions) - 1; i >= 0; i-- {
-		v := &a.s.ExposureVersions[i]
-		if v.DeploymentID == deploymentID && v.AdvisoryID == advisoryID && v.Until == nil {
-			until := day
-			v.Until = &until
-			return
 		}
 	}
 }
@@ -1644,14 +1610,24 @@ func (a *app) deploymentAt(d *deployment, day int) *deployment {
 }
 
 func (a *app) exposuresAt(day int) []exposure {
+	latestScan := make(map[string]*scanRecord)
+	for i := range a.s.Scans {
+		s := &a.s.Scans[i]
+		if s.Day <= day {
+			prev := latestScan[s.DeploymentID]
+			if prev == nil || s.Day >= prev.Day {
+				latestScan[s.DeploymentID] = s
+			}
+		}
+	}
 	rows := make([]exposure, 0)
 	for _, e := range a.s.ExposureHistory {
 		if e.OpenedDay > day || e.ClosedDay != nil && day >= *e.ClosedDay {
 			continue
 		}
-		for _, v := range a.s.ExposureVersions {
-			if v.DeploymentID == e.DeploymentID && v.AdvisoryID == e.AdvisoryID && v.From <= day && (v.Until == nil || day < *v.Until) {
-				e.Version = v.Version
+		if scan := latestScan[e.DeploymentID]; scan != nil {
+			if v := scan.Packages[packageKey(ecosystemField(e.Ecosystem), e.Package)]; v != "" {
+				e.Version = v
 			}
 		}
 		rows = append(rows, e)
@@ -1766,6 +1742,11 @@ func (a *app) getExposures(w http.ResponseWriter, r *http.Request, c caller) {
 		rows = rows[:limit]
 	}
 	out := make([]map[string]any, 0, len(rows))
+	viaCache := make(map[string]map[string][]string)
+	requirementsByPackage := make(map[string][]releaseRecord)
+	for _, rel := range a.s.ReleaseRecords {
+		requirementsByPackage[rel.PackageKey] = append(requirementsByPackage[rel.PackageKey], rel)
+	}
 	for _, e := range rows {
 		adv := a.s.Advisories[e.AdvisoryID]
 		exploited := adv.Exploited != nil && (asOf == nil || *adv.Exploited <= day)
@@ -1774,7 +1755,15 @@ func (a *app) getExposures(w http.ResponseWriter, r *http.Request, c caller) {
 			dep = a.deploymentAt(dep, day)
 		}
 		pk := packageKey(ecosystemField(e.Ecosystem), e.Package)
-		via := a.viaFor(dep.Packages, pk, e.Version)
+		paths, ok := viaCache[e.DeploymentID]
+		if !ok {
+			paths = a.viaMapFor(dep.Packages, requirementsByPackage)
+			viaCache[e.DeploymentID] = paths
+		}
+		via := paths[pk]
+		if via == nil {
+			via = []string{}
+		}
 		out = append(out, map[string]any{"deployment_id": e.DeploymentID, "advisory_id": e.AdvisoryID, "ecosystem": ecosystemField(e.Ecosystem), "package": e.Package, "version": e.Version, "via": via, "opened_day": e.OpenedDay, "fix_by": e.FixBy, "exploited": exploited, "overdue": day > e.FixBy})
 	}
 	writeJSON(w, 200, map[string]any{"exposures": out, "has_more": hasMore})
@@ -2085,29 +2074,18 @@ func (a *app) policyInput(day, slots int) (*policy.Input, map[policy.Pkg]map[pol
 	return in, textByRank
 }
 
-func (a *app) requirementsFor(packageKey, text string) []requirementBody {
-	eco, _, ok := splitPackageKey(packageKey)
-	if !ok {
-		return nil
-	}
-	for _, rel := range a.s.ReleaseRecords {
-		if rel.PackageKey == packageKey {
-			if c, err := version.Compare(version.Ecosystem(eco), rel.Version, text); err == nil && c == 0 {
-				return rel.Requires
-			}
-		}
-	}
-	return nil
-}
-
-// viaFor follows requirement declarations through packages the deployment runs. A range
+// viaMapFor follows requirement declarations through packages the deployment runs. A range
 // need not hold for the edge to identify why the target package is present.
-func (a *app) viaFor(packages map[string]string, targetKey, targetVersion string) []string {
+func (a *app) viaMapFor(packages map[string]string, requirementsByPackage map[string][]releaseRecord) map[string][]string {
 	keys := make([]string, 0, len(packages))
 	for k := range packages {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	via := make(map[string][]string, len(keys))
+	for _, k := range keys {
+		via[k] = []string{}
+	}
 	children := make(map[string][]string, len(keys))
 	incoming := make(map[string]int, len(keys))
 	running := make(map[string]bool, len(keys))
@@ -2119,12 +2097,18 @@ func (a *app) viaFor(packages map[string]string, targetKey, targetVersion string
 		if !ok {
 			continue
 		}
-		for _, req := range a.requirementsFor(source, packages[source]) {
-			target := packageKey(eco, req.Package)
-			if running[target] {
-				children[source] = append(children[source], target)
-				incoming[target]++
+		for _, rel := range requirementsByPackage[source] {
+			if c, err := version.Compare(version.Ecosystem(eco), rel.Version, packages[source]); err != nil || c != 0 {
+				continue
 			}
+			for _, req := range rel.Requires {
+				target := packageKey(eco, req.Package)
+				if running[target] {
+					children[source] = append(children[source], target)
+					incoming[target]++
+				}
+			}
+			break
 		}
 	}
 	var roots []string
@@ -2133,8 +2117,6 @@ func (a *app) viaFor(packages map[string]string, targetKey, targetVersion string
 			roots = append(roots, k)
 		}
 	}
-	seenRoots := make(map[string]bool)
-	var out []string
 	for _, root := range roots {
 		visited := map[string]bool{}
 		queue := []string{root}
@@ -2145,29 +2127,15 @@ func (a *app) viaFor(packages map[string]string, targetKey, targetVersion string
 				continue
 			}
 			visited[cur] = true
-			if cur == targetKey {
-				name := packages[root]
-				_ = name
-				_, rootName, _ := splitPackageKey(root)
-				if !seenRoots[rootName] {
-					out = append(out, rootName)
-					seenRoots[rootName] = true
-				}
-				break
-			}
+			_, rootName, _ := splitPackageKey(root)
+			via[cur] = append(via[cur], rootName)
 			queue = append(queue, children[cur]...)
 		}
 	}
-	if running[targetKey] {
-		// The self path is included only when this package itself is top-level.
-		if incoming[targetKey] == 0 && !seenRoots[func() string { _, n, _ := splitPackageKey(targetKey); return n }()] {
-			_, n, _ := splitPackageKey(targetKey)
-			out = append(out, n)
-		}
+	for _, names := range via {
+		sort.Strings(names)
 	}
-	_ = targetVersion // retained in the signature for historical callers; package graph uses each running version
-	sort.Strings(out)
-	return out
+	return via
 }
 
 func validPathCursor(s string) bool {
