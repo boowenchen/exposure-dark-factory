@@ -1,14 +1,17 @@
-"""Bench: play seeded stage-2 quarters against an in-process model of the service whose plans
+"""Bench: play seeded stage-3 quarters against an in-process model of the service whose plans
 come from the Go policy (bench/plancli), and compare quarter loss (stage-1 spec §11).
 
 The world simulator is imported read-only from the released stage folder (EXPOSURE_RELEASED,
-default /srv/df/released/stage-2); nothing of it is copied here. The model service implements
+default /srv/df/released/stage-3); nothing of it is copied here. The model service implements
 only what quarter play needs: releases, yanks, advisories, exploit flags, scans, changes,
 tokens, freezes, plans and the exposure list. Versions are ordered with the world's own
 `order` (a measuring device, independent of the product's version package) and handed to the
 policy as per-package ranks, as the product does.
 
     python3 bench/sim.py --seeds 1-5 --policies "baseline;plan" [--size default|largest]
+        [--profile standard|shared|staggered]
+
+Releases carry `requires`; their bounds are ranked in the required package's ranks.
 """
 from __future__ import annotations
 
@@ -21,8 +24,8 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.environ.get("EXPOSURE_RELEASED", "/srv/df/released/stage-2"))
-import world_2 as world  # noqa: E402  pylint: disable=wrong-import-position
+sys.path.insert(0, os.environ.get("EXPOSURE_RELEASED", "/srv/df/released/stage-3"))
+import world_3 as world  # noqa: E402  pylint: disable=wrong-import-position
 
 HERE = pathlib.Path(__file__).resolve().parent
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
@@ -37,8 +40,11 @@ class Planner:
 
     def __init__(self):
         binary = HERE / "plancli" / "plancli"
+        # BENCH_MODROOT: a module root whose ./bench and ./policy are this stage's (the
+        # stage folder itself once it has a go.mod).
+        root = os.environ.get("BENCH_MODROOT", str(HERE.parent))
         subprocess.run(["go", "build", "-o", str(binary), "./bench/plancli"],
-                       cwd=HERE.parent, check=True)
+                       cwd=root, check=True)
         self.proc = subprocess.Popen([str(binary)], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, text=True)
 
@@ -72,6 +78,7 @@ class Model:  # pylint: disable=too-many-instance-attributes
                      for d in body["deployments"]}
         self.running: dict[str, dict] = {d: {} for d in self.deps}   # key -> text
         self.releases: dict[str, list] = {}          # key -> [text as released]
+        self.requires: dict[tuple, list] = {}        # (key, text) -> [(dep key, range)]
         self.yanked: dict[str, set] = {}             # key -> {order tuple}
         self.freezes: dict[str, list] = {}           # dep -> [(from, until)]
         self.advisories: dict[str, dict] = {}
@@ -107,7 +114,11 @@ class Model:  # pylint: disable=too-many-instance-attributes
         self.day = max(self.day, day)
         parts = path.strip("/").split("/")
         if parts == ["releases"]:
-            self.releases.setdefault(key_of(body), []).append(body["version"])
+            k = key_of(body)
+            self.releases.setdefault(k, []).append(body["version"])
+            eco = k.split("/")[0]
+            self.requires.setdefault((k, body["version"]), [
+                (f"{eco}/{r['package']}", r["range"]) for r in body.get("requires") or []])
             return 201, {"release": body}
         if parts == ["yanks"]:
             k = key_of(body)
@@ -156,6 +167,10 @@ class Model:  # pylint: disable=too-many-instance-attributes
         for pk in self.running.values():
             for k, v in pk.items():
                 texts.setdefault(k, set()).add(v)
+        for needs in self.requires.values():
+            for k, r in needs:
+                texts.setdefault(k, set()).update(
+                    x for x in (r["introduced"], r["fixed"]) if x is not None)
         out = {}
         for k, vs in texts.items():
             eco = k.split("/")[0]
@@ -183,7 +198,11 @@ class Model:  # pylint: disable=too-many-instance-attributes
                     continue
                 released[(k, r)] = v
                 rel_rows.append({**named(k), "rank": r,
-                                 "yanked": world.order(eco, v) in self.yanked.get(k, ())})
+                                 "yanked": world.order(eco, v) in self.yanked.get(k, ()),
+                                 "requires": [{"package": dk.split("/")[1],
+                                               "range": [rank(dk, rg["introduced"]),
+                                                         rank(dk, rg["fixed"])]}
+                                              for dk, rg in self.requires[(k, v)]]})
         request = {
             "policy": self.policy, "day": day, "slots": slots, **self.extra,
             "deployments": [{"id": d, "criticality": r["criticality"], "windows": r["windows"],
@@ -213,17 +232,25 @@ class Model:  # pylint: disable=too-many-instance-attributes
                  "version": released[(f"{u['ecosystem']}/{u['package']}", u["rank"])]}
                 for u in answer["upgrades"]]
 
+    def needs(self, key: str, v: str) -> list:
+        """What the release of `key` that `v` is the same version as requires."""
+        eco = key.split("/")[0]
+        return next((r for (k, made), r in self.requires.items()
+                     if k == key and world.same(eco, made, v)), [])
+
     def get(self, path: str, token: str, **params):  # pylint: disable=unused-argument
         self.calls += 1
         assert path == "/exposures", path
-        rows = []
+        rows, via = [], {}
         for (d, a), e in sorted(self.open.items()):
+            if d not in via:
+                via[d] = world.tops(self.running[d], self.needs)
             eco, name = e["key"].split("/")
             rows.append({"deployment_id": d, "advisory_id": a, "ecosystem": eco, "package": name,
                          "version": e["version"], "opened_day": e["opened_day"],
                          "fix_by": e["fix_by"],
                          "exploited": self.advisories[a]["exploited_day"] is not None,
-                         "overdue": self.day > e["fix_by"]})
+                         "overdue": self.day > e["fix_by"], "via": via[d][e["key"]]})
         return {"exposures": rows, "has_more": False}
 
 
@@ -241,14 +268,15 @@ def main() -> None:
     parser.add_argument("--policies", default="baseline;plan",
                         help="; separated; name or name:{json params}")
     parser.add_argument("--size", default="default", choices=("default", "largest"))
+    parser.add_argument("--profile", default="standard", choices=world.PROFILES)
     parser.add_argument("--extra", default="{}", help="JSON params for the plan policy")
     args = parser.parse_args()
     planner = Planner()
-    sizes = {} if args.size == "default" else world.largest()
+    sizes = {} if args.size == "default" else world.largest(args.profile)
     results = []
     for seed in seeds(args.seeds):
-        quarter = world.make_quarter(seed, **sizes)
-        row = {"seed": seed}
+        quarter = world.make_quarter(seed, profile=args.profile, **sizes)
+        row = {"seed": seed, "profile": args.profile, "size": args.size}
         for policy in args.policies.split(";"):
             model = Model(planner, policy.split(":")[0],
                           json.loads(policy.split(":", 1)[1]) if ":" in policy

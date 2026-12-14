@@ -43,6 +43,10 @@ type release struct {
 	Package   string `json:"package"`
 	Rank      int    `json:"rank"`
 	Yanked    bool   `json:"yanked"`
+	Requires  []struct {
+		Package string  `json:"package"`
+		Range   [2]*int `json:"range"`
+	} `json:"requires"`
 }
 
 type exposure struct {
@@ -112,7 +116,13 @@ func build(r *request) *policy.Input {
 	}
 	for _, x := range r.Releases {
 		k := policy.Pkg{Ecosystem: x.Ecosystem, Name: x.Package}
-		in.Releases[k] = append(in.Releases[k], policy.Release{Version: policy.Version(x.Rank), Yanked: x.Yanked})
+		rel := policy.Release{Version: policy.Version(x.Rank), Yanked: x.Yanked}
+		for _, q := range x.Requires {
+			rel.Requires = append(rel.Requires, policy.Requirement{
+				Pkg:   policy.Pkg{Ecosystem: x.Ecosystem, Name: q.Package},
+				Range: policy.Range{Introduced: ptr(q.Range[0]), Fixed: ptr(q.Range[1])}})
+		}
+		in.Releases[k] = append(in.Releases[k], rel)
 	}
 	for _, e := range r.Exposures {
 		in.Exposures = append(in.Exposures, policy.Exposure(e))
