@@ -1,5 +1,5 @@
-// Package policy chooses the upgrades of a day's patch plan (stage-1 spec §10, §14 and the
-// stage-2 "Plans", "Yanked releases", "Freezes" and "A starting policy" sections).
+// Package policy chooses the upgrades of a day's patch plan (stage-1 spec §10, §14, the
+// stage-3 "Requirements", "Plans" and "A starting policy" sections, and the stage-2 "Plans", "Yanked releases", "Freezes" and "A starting policy" sections).
 //
 // The policy never parses version text. The service orders each package's versions in its
 // ecosystem and hands the policy integer ranks: within one Input and one package, a lower
@@ -22,6 +22,10 @@
 //  2. Releases lists every release of each Pkg, Yanked true for every yank accepted so far.
 //  3. Deployment.Frozen is true iff one of its freezes covers Input.Day (from <= Day <= until).
 //  4. Criticality and Windows are those in effect on Input.Day (stage-1 §8 changes).
+//  6. Releases also lists yanked releases with their Requires (a yanked release is not a
+//     target but still says what it requires).
+//  7. Ranks also cover every requirement bound, in the required package's ranks, even for a
+//     package with no release yet.
 //  5. An Upgrade's Version maps back to the one release with that rank; the plan names it
 //     with the text as it was released.
 package policy
@@ -103,8 +107,9 @@ type Exposure struct {
 
 // Release is one release of a package.
 type Release struct {
-	Version Version
-	Yanked  bool
+	Version  Version
+	Yanked   bool
+	Requires []Requirement // what this release requires (stage 3); nil: nothing
 }
 
 // Input is everything a plan may use. Plan, Baseline and Check never modify it.

@@ -5,7 +5,9 @@ import (
 	"sort"
 )
 
-// Check holds ups to rules 3 and 4 as stage 2 states them (slots counted as in "Plans",
+// Check holds ups to rules 3 and 4 as stage 3 states them (requirements hold after each
+// deployment's upgrades are carried out together; rule 4 over sets of one deployment's
+// upgrades) (slots counted as in "Plans",
 // frozen deployments and yanked releases excluded). It recomputes the open exposures from
 // what each deployment runs and the advisories (rule 2) rather than trusting in.Exposures,
 // and also refuses an in.Exposures entry that rule 2 does not support.
@@ -58,36 +60,88 @@ func Check(in *Input, ups []Upgrade) error {
 			return fmt.Errorf("exposure %s/%s does not hold", e.DeploymentID, e.AdvisoryID)
 		}
 	}
-	if SlotsUsed(ups) >= in.Slots {
+	st := newState(in)
+	for _, u := range ups {
+		if st.moved[u.DeploymentID] == nil {
+			st.moved[u.DeploymentID] = map[Pkg]Version{}
+		}
+		st.moved[u.DeploymentID][u.Pkg] = u.Version
+		if u.Pkg.Shared() {
+			st.shared[slotKey{u.Pkg, u.Version}] = true
+		}
+	}
+	st.used = SlotsUsed(ups)
+	ids := make([]string, 0, len(in.Deployments))
+	for id := range in.Deployments {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if len(st.moved[id]) == 0 {
+			continue
+		}
+		d := in.Deployments[id]
+		if b, bad := st.ri.broken(d, st.depPkgs(id), st.moved[id]); bad {
+			return fmt.Errorf("%s: %v requires %v in %s, which would not hold",
+				id, b.Holder, b.Req.Pkg, fmtRange(b.Req.Range))
+		}
+	}
+	if st.used >= in.Slots {
 		return nil
 	}
-	// Rule 4: with a slot free, any single further upgrade is allowed by rule 3, so no open
-	// exposure on a plannable deployment, on a package the plan leaves alone, may have a
-	// newer target outside its advisory's ranges.
+	// Rule 4 (stage 3): with a slot free, no set of upgrades of one deployment that rule 3
+	// lets join the plan together may close an open exposure. Open exposures are recomputed
+	// from rule 2; one on a package the plan already moves on that deployment cannot be in
+	// such a set.
 	byPkg := map[Pkg][]*Advisory{}
 	for _, a := range in.Advisories {
 		byPkg[a.Pkg] = append(byPkg[a.Pkg], a)
 	}
-	for id, d := range in.Deployments {
+	for _, as := range byPkg {
+		sort.Slice(as, func(i, j int) bool { return as[i].ID < as[j].ID })
+	}
+	for _, id := range ids {
+		d := in.Deployments[id]
 		if !d.Plannable(in.Day) {
 			continue
 		}
-		for pkg, running := range d.Packages {
-			if done[pair{id, pkg}] {
+		for _, pkg := range st.depPkgs(id) {
+			if st.has(id, pkg) {
 				continue
 			}
+			running := d.Packages[pkg]
 			for _, a := range byPkg[pkg] {
 				if !a.Covers(running) {
 					continue
 				}
+				var closers []Version
 				for _, v := range newer(tg[pkg], running) {
 					if !a.Covers(v) {
-						return fmt.Errorf("%d of %d slots used while %s %v rank %d would close %s",
-							SlotsUsed(ups), in.Slots, id, pkg, v, a.ID)
+						closers = append(closers, v)
 					}
+				}
+				if len(closers) == 0 {
+					continue
+				}
+				if set, ok := st.findSet(id, pkg, closers, false); ok {
+					return fmt.Errorf("%d of %d slots used while %s %s would close %s",
+						st.used, in.Slots, id, setKey(set), a.ID)
+				}
+				if st.undecided {
+					return fmt.Errorf("rule 4 undecided: search budget ran out on %s %v", id, pkg)
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func fmtRange(r Range) string {
+	f := func(v *Version) string {
+		if v == nil {
+			return "-"
+		}
+		return fmt.Sprint(*v)
+	}
+	return "[" + f(r.Introduced) + "," + f(r.Fixed) + ")"
 }

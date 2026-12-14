@@ -49,19 +49,20 @@ func newer(sorted []Version, v Version) []Version {
 	return sorted[i:]
 }
 
-// Baseline is the stage-2 starting policy, exactly: stage-1 §14 with packages in their
-// ecosystems, slots counted as in "Plans", frozen deployments and yanked releases left out,
-// each upgrade to the oldest version that closes the exposure within slots, an exposure no
-// such version closes passed over, and the walk going on to the end of the list.
-func Baseline(in *Input) []Upgrade {
-	tg := targets(in)
-	type cand struct {
-		dep, adv string
-		pkg      Pkg
-		w        int64
-		closers  []Version // newer targets outside every range, oldest first
-	}
-	var cands []cand
+// entry is one exposure on the starting policy's list.
+type entry struct {
+	dep, adv string
+	pkg      Pkg
+	w        int64
+	closers  []Version // newer targets outside every range of the advisory, oldest first
+}
+
+// walkList is the list of §14 with the stage-2 changes: each open exposure on a deployment
+// whose windows include the day and that is not frozen, which some released, unyanked
+// version newer than the running one would close; by weight on the day, highest first, then
+// deployment_id, then advisory_id.
+func walkList(in *Input, tg map[Pkg][]Version) []entry {
+	var list []entry
 	for _, e := range in.Exposures {
 		d, a := in.Deployments[e.DeploymentID], in.Advisories[e.AdvisoryID]
 		if d == nil || a == nil || !d.Plannable(in.Day) {
@@ -78,47 +79,73 @@ func Baseline(in *Input) []Upgrade {
 			}
 		}
 		if len(closers) > 0 {
-			cands = append(cands, cand{e.DeploymentID, e.AdvisoryID, a.Pkg,
+			list = append(list, entry{e.DeploymentID, e.AdvisoryID, a.Pkg,
 				Weight(d.Criticality, a, e.FixBy, in.Day), closers})
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].w != cands[j].w {
-			return cands[i].w > cands[j].w
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].w != list[j].w {
+			return list[i].w > list[j].w
 		}
-		if cands[i].dep != cands[j].dep {
-			return cands[i].dep < cands[j].dep
+		if list[i].dep != list[j].dep {
+			return list[i].dep < list[j].dep
 		}
-		return cands[i].adv < cands[j].adv
+		return list[i].adv < list[j].adv
 	})
-	type pair struct {
-		dep string
-		pkg Pkg
-	}
-	done := map[pair]bool{}
-	slots := map[slotKey]bool{}
-	used := 0
-	ups := []Upgrade{}
-	for _, c := range cands {
-		p := pair{c.dep, c.pkg}
-		if done[p] {
-			continue
-		}
-		for _, v := range c.closers {
-			shares := c.pkg.Shared() && slots[slotKey{c.pkg, v}]
-			if !shares && used >= in.Slots {
-				continue
-			}
-			if !shares {
-				used++
-				if c.pkg.Shared() {
-					slots[slotKey{c.pkg, v}] = true
+	return list
+}
+
+// complete runs the stage-3 starting policy from the plan s already holds: walk the list,
+// adding to each exposure whose (deployment, package) has no upgrade yet the oldest closer
+// rule 3 lets join the plan alone; after a walk that added something, walk again. After a
+// walk that added nothing, add the fewest-upgrade rule-3-legal set (ties: setLess) for the
+// first exposure on the list that such a set closes, and walk again. Stop when there is
+// none. When it stops with a slot free, no set of one deployment closes an open exposure
+// (rule 4), unless a search ran out of budget (s.undecided).
+func (s *pstate) complete(list []entry) {
+	for {
+		for added := true; added; {
+			added = false
+			for _, c := range list {
+				if s.has(c.dep, c.pkg) {
+					continue
+				}
+				for _, v := range c.closers {
+					set := map[Pkg]Version{c.pkg: v}
+					if s.legal(c.dep, set) {
+						s.add(c.dep, set)
+						added = true
+						break
+					}
 				}
 			}
-			done[p] = true
-			ups = append(ups, Upgrade{c.dep, c.pkg, v})
-			break
+		}
+		found := false
+		for _, c := range list {
+			if s.has(c.dep, c.pkg) {
+				continue
+			}
+			if set, ok := s.findSet(c.dep, c.pkg, c.closers, true); ok {
+				s.add(c.dep, set)
+				found = true
+				break
+			}
+		}
+		if !found {
+			return
 		}
 	}
-	return ups
+}
+
+// Baseline is the stage-3 starting policy exactly (see complete), on top of the stage-2
+// one: packages in their ecosystems, slots counted as in "Plans", frozen deployments and
+// yanked releases left out. Upgrades come in the order they were added; a set's upgrades in
+// package order.
+func Baseline(in *Input) []Upgrade {
+	s := newState(in)
+	s.complete(walkList(in, s.tg))
+	if s.ups == nil {
+		return []Upgrade{}
+	}
+	return s.ups
 }

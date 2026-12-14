@@ -173,12 +173,42 @@ func pairs(in *Input, p Params) []*pairState {
 	return out
 }
 
-// Choose fills the slots greedily by expected avoided loss per slot. A plain pair takes a
-// slot of its own; a shared slot (non-plain package, one version) is worth the sum over
-// every pair it would close something on. While a slot is free and some pair is still
-// closable, it keeps going, so a plan short of its slots has taken every closable pair
-// (rule 4).
+// Choose is the stage-3 plan: the stage-2 greedy proposes upgrades by expected avoided loss
+// per slot (seed); each is kept when rule 3 lets it join the plan alone, or else together
+// with the fewest supporting upgrades of its deployment. The starting policy's completion
+// then fills what is left, which also makes a plan short of its slots satisfy rule 4.
 func Choose(in *Input, p Params) []Upgrade {
+	s := newState(in)
+	for _, u := range seed(in, p) {
+		if s.has(u.DeploymentID, u.Pkg) {
+			continue
+		}
+		set := map[Pkg]Version{u.Pkg: u.Version}
+		if s.legal(u.DeploymentID, set) {
+			s.add(u.DeploymentID, set)
+		} else if more, ok := s.findSet(u.DeploymentID, u.Pkg, []Version{u.Version}, true); ok {
+			s.add(u.DeploymentID, more)
+		}
+	}
+	s.complete(walkList(in, s.tg))
+	ups := s.ups
+	sort.Slice(ups, func(i, j int) bool {
+		if ups[i].DeploymentID != ups[j].DeploymentID {
+			return ups[i].DeploymentID < ups[j].DeploymentID
+		}
+		return ups[i].Pkg.Less(ups[j].Pkg)
+	})
+	if ups == nil {
+		ups = []Upgrade{}
+	}
+	return ups
+}
+
+// seed is the stage-2 greedy (phase 1 only): it fills the slots by expected avoided loss
+// per slot, a plain pair taking a slot of its own and a shared slot (non-plain package, one
+// version) being worth the sum over every pair it would close something on. Upgrades come in
+// the order chosen; requirements are not considered.
+func seed(in *Input, p Params) []Upgrade {
 	all := pairs(in, p)
 	groups := map[slotKey]*group{}
 	var glist []*group
@@ -248,75 +278,6 @@ func Choose(in *Input, p Params) []Upgrade {
 				assign(ps, bestGroup.key.v)
 			}
 		}
-	}
-	// Phase 2 (rule 4): a slot is still free, so every remaining closable pair must be
-	// upgraded. Join an already chosen shared slot when one closes something (free), else
-	// take slots for the least harmful moves until every pair is covered or slots run out.
-	if used < in.Slots {
-		for _, ps := range all {
-			if ps.assigned || !ps.pkg.Shared() {
-				continue
-			}
-			var pick *option
-			for i := range ps.opts {
-				o := &ps.opts[i]
-				if groups[slotKey{ps.pkg, o.v}].chosen && (pick == nil || o.val >= pick.val) {
-					pick = o
-				}
-			}
-			if pick != nil {
-				assign(ps, pick.v)
-			}
-		}
-		for used < in.Slots {
-			var bestPair *pairState
-			var bestGroup *group
-			bestVal := 0.0
-			found := false
-			for _, ps := range all {
-				if !ps.pkg.Shared() && !ps.assigned && (!found || ps.opts[ps.best].val > bestVal) {
-					bestPair, bestVal, found = ps, ps.opts[ps.best].val, true
-				}
-			}
-			for _, g := range glist {
-				if g.chosen {
-					continue
-				}
-				sum, some := 0.0, false
-				for _, ps := range g.members {
-					if !ps.assigned {
-						val, _ := ps.valAt(g.key.v)
-						sum, some = sum+val, true
-					}
-				}
-				if some && (!found || sum > bestVal+1e-9) {
-					bestPair, bestGroup, bestVal, found = nil, g, sum, true
-				}
-			}
-			if !found {
-				break
-			}
-			used++
-			if bestPair != nil {
-				assign(bestPair, bestPair.opts[bestPair.best].v)
-				continue
-			}
-			bestGroup.chosen = true
-			for _, ps := range bestGroup.members {
-				if !ps.assigned {
-					assign(ps, bestGroup.key.v)
-				}
-			}
-		}
-	}
-	sort.Slice(ups, func(i, j int) bool {
-		if ups[i].DeploymentID != ups[j].DeploymentID {
-			return ups[i].DeploymentID < ups[j].DeploymentID
-		}
-		return ups[i].Pkg.Less(ups[j].Pkg)
-	})
-	if ups == nil {
-		ups = []Upgrade{}
 	}
 	return ups
 }

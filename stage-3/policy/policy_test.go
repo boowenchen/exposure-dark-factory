@@ -126,7 +126,7 @@ func TestFrozenAndYanked(t *testing.T) {
 	in := shared()
 	in.Slots = 5
 	in.Deployments["d2"].Frozen = true
-	in.Releases[heronLibz] = []Release{{1, false}, {3, true}, {4, false}}
+	in.Releases[heronLibz] = []Release{{Version: 1}, {Version: 3, Yanked: true}, {Version: 4}}
 	for name, f := range map[string]func(*Input) []Upgrade{"plan": Plan, "baseline": Baseline} {
 		ups := f(in)
 		if len(ups) != 2 {
@@ -207,7 +207,7 @@ func randomInput(r *rand.Rand) *Input {
 	pkgs := []Pkg{{Plain, "a"}, {Wren, "a"}, {Heron, "b"}, {Crane, "c"}, {Plain, "c"}}
 	for _, p := range pkgs {
 		for i := 0; i < 1+r.Intn(6); i++ {
-			in.Releases[p] = append(in.Releases[p], Release{Version(r.Intn(8)), r.Intn(6) == 0})
+			in.Releases[p] = append(in.Releases[p], Release{Version: Version(r.Intn(8)), Yanked: r.Intn(6) == 0})
 		}
 	}
 	for i := 0; i < 1+r.Intn(8); i++ {
