@@ -31,3 +31,23 @@ Times cover the Go policy alone, in process (n/m: not measured in that run). On 
 Plan moves roughly twice as many deployment packages as the Baseline from the same slots.
 Every day's plan passed the world's stage-3 rule 3/4 check and `policy.Check`; Check never reported an undecided (budget-exhausted) search. Whether Plan or
 Baseline searches hit the budget is not yet instrumented.
+
+## End to end against the product a668d90 (hub 1b65835)
+
+`bench/e2e.py` plays world_3 quarters over HTTP against a local binary built from stage-3 at
+hub 1b65835 (product code a668d90, `CGO_ENABLED=0 go build`), pinned to 2 CPUs with
+`taskset -c 0,1`, with a fresh `DATA_DIR` per quarter; `world_3.audit` (stage-2 audit plus
+reads of the past on day 0, every seventh day and the day before the last, all deployments)
+runs at the end. Requests are sequential. Docker is not available in this environment.
+
+| Seed | Profile | Product loss | Baseline loss (sim) | Ratio | Audit | Slowest request | Calls | Wall time |
+|---|---|---|---|---|---|---|---|---|
+| 101 | standard | 90,835,182 | 216,365,506 | 0.420 | pass | 0.667 s | 9,945 | 160 s |
+| 101 | shared | 128,118,630 | 308,292,132 | 0.416 | pass | 0.561 s | 10,255 | 160 s |
+| 101 | staggered | 127,118,663 | 301,519,750 | 0.422 | pass | 0.654 s | 10,149 | 156 s |
+
+Every product loss equals the bench model's `plan` loss exactly. A rerun of `standard` with
+per-endpoint timing: GET /exposures?as_of 0.906 s, GET /summary?as_of 0.626 s,
+POST /advisories 0.266 s, POST /scans 0.202 s, POST /plans 0.195 s. The reads of the past
+come close to the 1 s request limit at default size; they are the product's risk, reported
+to the Implementer.

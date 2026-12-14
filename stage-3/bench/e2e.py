@@ -28,6 +28,26 @@ def seeds(text: str) -> list[int]:
     return out
 
 
+def track(service) -> dict:
+    """Record the slowest request per endpoint (method, path without ids, as_of or not)."""
+    worst: dict[str, float] = {}
+    timed = service._timed  # pylint: disable=protected-access
+
+    def wrapper(method, path, **kwargs):
+        started = time.monotonic()
+        try:
+            return timed(method, path, **kwargs)
+        finally:
+            parts = path.strip("/").split("/")
+            name = f"{method} /{parts[0]}" + ("/{id}/" + "/".join(parts[2:]) if len(parts) > 1 else "")
+            if "as_of" in (kwargs.get("params") or {}):
+                name += "?as_of"
+            worst[name] = round(max(worst.get(name, 0.0), time.monotonic() - started), 3)
+
+    service._timed = wrapper  # pylint: disable=protected-access
+    return worst
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", required=True)
@@ -39,6 +59,7 @@ def main() -> None:
     for seed in seeds(args.seeds):
         quarter = world.make_quarter(seed, profile=args.profile, **sizes)
         service = world.Http(args.url)
+        worst = track(service)
         started = time.monotonic()
         row = {"seed": seed, "size": args.size, "profile": args.profile}
         try:
@@ -52,6 +73,7 @@ def main() -> None:
         except Exception as error:  # pylint: disable=broad-exception-caught
             row["broke"] = f"{type(error).__name__}: {error}"[:400]
         row.update(calls=service.calls, slowest_request_s=round(service.slowest, 3),
+                   slowest_by_endpoint=dict(sorted(worst.items(), key=lambda kv: -kv[1])[:6]),
                    seconds=round(time.monotonic() - started, 1))
         service.close()
         print(json.dumps(row), flush=True)
