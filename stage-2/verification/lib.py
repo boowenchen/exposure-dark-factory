@@ -69,8 +69,8 @@ def eco_kw(eco):
 class World:
     """A reset service with a client per role."""
 
-    def __init__(self, body=None):
-        self.http = httpx.Client(base_url=BASE, timeout=10.0)
+    def __init__(self, body=None, base=None):
+        self.http = httpx.Client(base_url=base or BASE, timeout=10.0)
         self.body = body or default_reset()
         self.reset(self.body)
         self.feed = Caller(FEED, self.http)
