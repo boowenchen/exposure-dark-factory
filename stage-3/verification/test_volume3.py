@@ -231,10 +231,17 @@ def test_kill9_with_history_every_response_and_every_as_of_stays_true(restart):
     def view(c):
         return [(c.get("/summary", params={"as_of": a}).json(), c.get("/exposures", params={"as_of": a, "limit": 500}).json(),
                  c.get("/deployments/dep001", params={"as_of": a}).json()) for a in days]
-    before = (view(ops), ops.get("/summary").json(), http.get("/_test/export").json())
+    canon = lambda e: json.dumps(e, sort_keys=True)  # noqa: E731
+    def norm_export(doc):
+        """the service's own export: order of the exposure_history list is not behaviour (as_of views are compared above)"""
+        doc = dict(doc)
+        if isinstance(doc.get("exposure_history"), list):
+            doc["exposure_history"] = sorted(canon(e) for e in doc["exposure_history"])
+        return doc
+    before = (view(ops), ops.get("/summary").json(), norm_export(http.get("/_test/export").json()))
     restart()
     ops2 = Caller(OPS, httpx.Client(base_url=BASE, timeout=12.0))
-    after = (view(ops2), ops2.get("/summary").json(), ops2.http.get("/_test/export").json())
+    after = (view(ops2), ops2.get("/summary").json(), norm_export(ops2.http.get("/_test/export").json()))
     assert after[0] == before[0], "as_of views changed across kill -9"
     assert after[1] == before[1] and after[2] == before[2]
     for call, first in ((lambda: ops2.post("/plans", {"day": hi + 1, "slots": 20}, k="pk-v3"), pl),
