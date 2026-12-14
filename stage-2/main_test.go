@@ -176,6 +176,22 @@ func TestEcosystemRecordsYankPlanningAndFreeze(t *testing.T) {
 	if got := requestApp(t, a, "POST", "/releases", badEco, `{"ecosystem":null,"package":"x","version":"1.0.0","day":0}`); got.Code != 422 {
 		t.Fatalf("non-string ecosystem accepted: %d %s", got.Code, got.Body.String())
 	}
+	badEco.Set("Idempotency-Key", "empty-eco")
+	if got := requestApp(t, a, "POST", "/releases", badEco, `{"ecosystem":"","package":"x","version":"1.0.0","day":0}`); got.Code != 422 {
+		t.Fatalf("empty release ecosystem accepted: %d %s", got.Code, got.Body.String())
+	}
+	badEco.Set("Idempotency-Key", "empty-adv-eco")
+	if got := requestApp(t, a, "POST", "/advisories", badEco, `{"ecosystem":"","advisory_id":"bad","package":"x","ranges":[{"introduced":null,"fixed":null}],"severity":1,"likelihood":1,"day":0}`); got.Code != 422 {
+		t.Fatalf("empty advisory ecosystem accepted: %d %s", got.Code, got.Body.String())
+	}
+	badScan := http.Header{"Authorization": []string{"Bearer scantok"}, "Idempotency-Key": []string{"empty-scan-eco"}}
+	if got := requestApp(t, a, "POST", "/deployments/dep1/scans", badScan, `{"day":0,"packages":[{"ecosystem":"","package":"x","version":"1.0.0"}]}`); got.Code != 422 {
+		t.Fatalf("empty scan ecosystem accepted: %d %s", got.Code, got.Body.String())
+	}
+	badEco.Set("Idempotency-Key", "empty-yank-eco")
+	if got := requestApp(t, a, "POST", "/yanks", badEco, `{"ecosystem":"","package":"x","version":"1.0.0","day":0}`); got.Code != 422 {
+		t.Fatalf("empty yank ecosystem accepted: %d %s", got.Code, got.Body.String())
+	}
 	dup := feed.Clone()
 	dup.Set("Idempotency-Key", "rel-alias")
 	if got := requestApp(t, a, "POST", "/releases", dup, `{"ecosystem":"heron","package":"libz","version":"2.0.0","day":0}`); got.Code != 409 || !strings.Contains(got.Body.String(), "already_released") {
@@ -239,6 +255,32 @@ func TestEcosystemRecordsYankPlanningAndFreeze(t *testing.T) {
 	replay := requestApp(t, a, "POST", "/releases", replayHeader, `{"ecosystem":"heron","package":"libz","version":"1.9","day":0}`)
 	if replay.Code != 201 || !strings.Contains(replay.Body.String(), `"version":"1.9"`) {
 		t.Fatalf("imported request did not replay: %d %s", replay.Code, replay.Body.String())
+	}
+}
+
+func TestYankResponseUsesYankDayAndReplaysExactly(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[],"deployments":[],"feed_token":"feedtok","scanner_token":"scantok","ops_token":"opstok"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d", got.Code)
+	}
+	h := http.Header{"Authorization": []string{"Bearer feedtok"}, "Idempotency-Key": []string{"release-1"}}
+	if got := requestApp(t, a, "POST", "/releases", h, `{"ecosystem":"heron","package":"libz","version":"2.0","day":0}`); got.Code != 201 {
+		t.Fatalf("release: %d %s", got.Code, got.Body.String())
+	}
+	h.Set("Idempotency-Key", "yank-1")
+	body := `{"ecosystem":"heron","package":"libz","version":"2.0.0","day":9}`
+	first := requestApp(t, a, "POST", "/yanks", h, body)
+	if first.Code != 200 || !strings.Contains(first.Body.String(), `"version":"2.0"`) || !strings.Contains(first.Body.String(), `"day":9`) {
+		t.Fatalf("yank response should echo release version and request day: %d %s", first.Code, first.Body.String())
+	}
+	replay := requestApp(t, a, "POST", "/yanks", h, body)
+	if replay.Code != first.Code || !bytes.Equal(replay.Body.Bytes(), first.Body.Bytes()) {
+		t.Fatalf("yank replay changed: %d %s, want %d %s", replay.Code, replay.Body.String(), first.Code, first.Body.String())
 	}
 }
 

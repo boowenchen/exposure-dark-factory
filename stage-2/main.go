@@ -139,6 +139,17 @@ func ecosystemField(v string) string {
 	}
 	return v
 }
+func optionalEcosystemValid(fields map[string]json.RawMessage) bool {
+	raw, ok := fields["ecosystem"]
+	if !ok {
+		return true
+	}
+	var e string
+	if len(bytes.TrimSpace(raw)) == 0 || bytes.TrimSpace(raw)[0] != '"' || json.Unmarshal(raw, &e) != nil {
+		return false
+	}
+	return version.ValidEcosystem(version.Ecosystem(e))
+}
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -413,16 +424,16 @@ func validPayload(typ string, b []byte) bool {
 	switch typ {
 	case "release":
 		var x releaseBody
-		return optionalStringField(fields, "ecosystem") && required("package", "version", "day") && decode(b, &x) == nil && validPkg(x.Package) && version.ValidEcosystem(version.Ecosystem(ecosystemField(x.Ecosystem))) && validVersionFor(ecosystemField(x.Ecosystem), x.Version) && x.Day >= 0
+		return optionalEcosystemValid(fields) && required("package", "version", "day") && decode(b, &x) == nil && validPkg(x.Package) && version.ValidEcosystem(version.Ecosystem(ecosystemField(x.Ecosystem))) && validVersionFor(ecosystemField(x.Ecosystem), x.Version) && x.Day >= 0
 	case "yank":
 		var x releaseBody
-		return optionalStringField(fields, "ecosystem") && required("package", "version", "day") && decode(b, &x) == nil && validPkg(x.Package) && version.ValidEcosystem(version.Ecosystem(ecosystemField(x.Ecosystem))) && validVersionFor(ecosystemField(x.Ecosystem), x.Version) && x.Day >= 0
+		return optionalEcosystemValid(fields) && required("package", "version", "day") && decode(b, &x) == nil && validPkg(x.Package) && version.ValidEcosystem(version.Ecosystem(ecosystemField(x.Ecosystem))) && validVersionFor(ecosystemField(x.Ecosystem), x.Version) && x.Day >= 0
 	case "freeze":
 		var x freezeBody
 		return required("deployment_id", "from", "until", "day") && decode(b, &x) == nil && validID(x.DeploymentID) && x.Day >= 0 && x.From >= x.Day && x.Until >= x.From
 	case "advisory":
 		var x advisoryBody
-		if !optionalStringField(fields, "ecosystem") || !required("advisory_id", "package", "ranges", "severity", "likelihood", "day") || decode(b, &x) != nil || !validID(x.ID) || !validPkg(x.Package) || !version.ValidEcosystem(version.Ecosystem(ecosystemField(x.Ecosystem))) || len(x.Ranges) < 1 || len(x.Ranges) > 10 || x.Severity < 0 || x.Severity > 100 || x.Likelihood < 0 || x.Likelihood > 1000 || x.Day < 0 {
+		if !optionalEcosystemValid(fields) || !required("advisory_id", "package", "ranges", "severity", "likelihood", "day") || decode(b, &x) != nil || !validID(x.ID) || !validPkg(x.Package) || !version.ValidEcosystem(version.Ecosystem(ecosystemField(x.Ecosystem))) || len(x.Ranges) < 1 || len(x.Ranges) > 10 || x.Severity < 0 || x.Severity > 100 || x.Likelihood < 0 || x.Likelihood > 1000 || x.Day < 0 {
 			return false
 		}
 		if !rangeObjectsValid(b) {
@@ -449,7 +460,7 @@ func validPayload(typ string, b []byte) bool {
 		return required("day") && decode(b, &x) == nil && x.Day >= 0
 	case "scan":
 		var x scanBody
-		if !required("day", "packages") || !packageEcosystemsAreStrings(fields["packages"]) || decode(b, &x) != nil || x.Day < 0 || x.Packages == nil {
+		if !required("day", "packages") || !packageEcosystemsValid(fields["packages"]) || decode(b, &x) != nil || x.Day < 0 || x.Packages == nil {
 			return false
 		}
 		seen := map[string]bool{}
@@ -506,25 +517,14 @@ func fieldNull(m map[string]json.RawMessage, k string) bool {
 	return ok && bytes.Equal(bytes.TrimSpace(v), []byte("null"))
 }
 func hasField(m map[string]json.RawMessage, k string) bool { _, ok := m[k]; return ok }
-func optionalStringField(m map[string]json.RawMessage, k string) bool {
-	raw, ok := m[k]
-	if !ok {
-		return true
-	}
-	if len(bytes.TrimSpace(raw)) == 0 || bytes.TrimSpace(raw)[0] != '"' {
-		return false
-	}
-	var value string
-	return json.Unmarshal(raw, &value) == nil
-}
-func packageEcosystemsAreStrings(raw json.RawMessage) bool {
+func packageEcosystemsValid(raw json.RawMessage) bool {
 	var rows []json.RawMessage
 	if json.Unmarshal(raw, &rows) != nil {
 		return false
 	}
 	for _, row := range rows {
 		var fields map[string]json.RawMessage
-		if json.Unmarshal(row, &fields) != nil || fields == nil || !optionalStringField(fields, "ecosystem") {
+		if json.Unmarshal(row, &fields) != nil || fields == nil || !optionalEcosystemValid(fields) {
 			return false
 		}
 	}
@@ -1112,7 +1112,7 @@ func (a *app) yank(w http.ResponseWriter, b []byte) {
 	}
 	a.s.Yanks[key] = true
 	a.s.Highest = x.Day
-	writeJSON(w, 200, map[string]any{"yank": map[string]any{"ecosystem": e, "package": x.Package, "version": released, "day": a.s.Releases[pkg][released]}})
+	writeJSON(w, 200, map[string]any{"yank": map[string]any{"ecosystem": e, "package": x.Package, "version": released, "day": x.Day}})
 }
 
 func (a *app) freeze(w http.ResponseWriter, b []byte, c caller) {
