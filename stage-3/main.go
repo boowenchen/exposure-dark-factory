@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"exposure/policy"
@@ -1908,8 +1909,10 @@ func (a *app) plan(w http.ResponseWriter, b []byte) {
 		return
 	}
 	in, releaseText := a.policyInput(x.Day, x.Slots)
+	policyStarted := time.Now()
 	ups := policy.Plan(in)
-	if policy.Check(in, ups) != nil {
+	checkErr := policy.Check(in, ups)
+	if (checkErr != nil && !errors.Is(checkErr, policy.ErrUndecided)) || time.Since(policyStarted) > 700*time.Millisecond {
 		ups = policy.Baseline(in)
 	}
 	out := []map[string]any{}
