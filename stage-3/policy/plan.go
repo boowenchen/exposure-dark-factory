@@ -178,6 +178,13 @@ func pairs(in *Input, p Params) []*pairState {
 // with the fewest supporting upgrades of its deployment. The starting policy's completion
 // then fills what is left, which also makes a plan short of its slots satisfy rule 4.
 func Choose(in *Input, p Params) []Upgrade {
+	ups, _ := ChooseStats(in, p)
+	return ups
+}
+
+// ChooseStats is Choose that also reports whether some set search ran out of SearchBudget
+// (such a set was skipped; the plan is still legal but may close less).
+func ChooseStats(in *Input, p Params) ([]Upgrade, bool) {
 	s := newState(in)
 	for _, u := range seed(in, p) {
 		if s.has(u.DeploymentID, u.Pkg) {
@@ -201,7 +208,7 @@ func Choose(in *Input, p Params) []Upgrade {
 	if ups == nil {
 		ups = []Upgrade{}
 	}
-	return ups
+	return ups, s.undecided
 }
 
 // seed is the stage-2 greedy (phase 1 only): it fills the slots by expected avoided loss

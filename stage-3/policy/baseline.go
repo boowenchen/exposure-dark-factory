@@ -142,10 +142,17 @@ func (s *pstate) complete(list []entry) {
 // yanked releases left out. Upgrades come in the order they were added; a set's upgrades in
 // package order.
 func Baseline(in *Input) []Upgrade {
+	ups, _ := BaselineStats(in)
+	return ups
+}
+
+// BaselineStats is Baseline that also reports whether some set search ran out of
+// SearchBudget.
+func BaselineStats(in *Input) ([]Upgrade, bool) {
 	s := newState(in)
 	s.complete(walkList(in, s.tg))
 	if s.ups == nil {
-		return []Upgrade{}
+		return []Upgrade{}, s.undecided
 	}
-	return s.ups
+	return s.ups, s.undecided
 }

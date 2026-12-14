@@ -70,6 +70,7 @@ class Model:  # pylint: disable=too-many-instance-attributes
         self.calls, self.slowest = 0, 0.0
         self.plan_micros: list[int] = []
         self.check_micros: list[int] = []
+        self.budget_hits = 0
         self.check_failures: list[str] = []
         self.slot_use: list[tuple[int, int, int]] = []   # (slots, used, upgrades)
 
@@ -226,6 +227,7 @@ class Model:  # pylint: disable=too-many-instance-attributes
             raise RuntimeError(answer["error"])
         self.plan_micros.append(answer["micros"])
         self.check_micros.append(answer["check_micros"])
+        self.budget_hits += bool(answer.get("budget_hit"))
         self.slot_use.append((slots, answer["slots_used"], len(answer["upgrades"])))
         if answer["check"]:
             self.check_failures.append(f"day {day}: {answer['check']}")
@@ -297,6 +299,7 @@ def main() -> None:
                            if model.plan_micros else None,
                            "plan_ms_max": max(model.plan_micros, default=0) / 1000,
                            "check_ms_max": max(model.check_micros, default=0) / 1000,
+                           "budget_hit_days": model.budget_hits,
                            "full_days": f"{full}/{len(model.slot_use)}",
                            "upgrades": sum(n for _, _, n in model.slot_use),
                            "invalid": model.check_failures[:3]}

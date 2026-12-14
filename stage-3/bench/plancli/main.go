@@ -81,6 +81,7 @@ type answer struct {
 	Check    *string   `json:"check"`
 	Micros   int64     `json:"micros"`
 	CheckUs  int64     `json:"check_micros"`
+	Budget   bool      `json:"budget_hit"`
 	Error    string    `json:"error,omitempty"`
 }
 
@@ -147,7 +148,7 @@ func main() {
 			var ups []policy.Upgrade
 			switch r.Policy {
 			case "baseline":
-				ups = policy.Baseline(in)
+				ups, a.Budget = policy.BaselineStats(in)
 			default:
 				p := policy.DefaultParams
 				if r.ExploitHorizon > 0 {
@@ -156,7 +157,7 @@ func main() {
 				if r.MinGap > 0 {
 					p.MinGap = r.MinGap
 				}
-				ups = policy.Choose(in, p)
+				ups, a.Budget = policy.ChooseStats(in, p)
 			}
 			a.Micros = time.Since(start).Microseconds()
 			start = time.Now()
