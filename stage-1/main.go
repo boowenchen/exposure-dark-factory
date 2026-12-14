@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"exposure/policy"
 )
@@ -64,23 +65,38 @@ type exposure struct {
 	Version      string `json:"version"`
 	OpenedDay    int    `json:"opened_day"`
 	FixBy        int    `json:"fix_by"`
+	ClosedDay    *int   `json:"closed_day,omitempty"`
+}
+type scanRecord struct {
+	DeploymentID string            `json:"deployment_id"`
+	Day          int               `json:"day"`
+	Packages     map[string]string `json:"packages"`
+}
+type changeRecord struct {
+	DeploymentID string `json:"deployment_id"`
+	Day          int    `json:"day"`
+	Criticality  *int   `json:"criticality,omitempty"`
+	Windows      *[]int `json:"windows,omitempty"`
 }
 type idemRecord struct {
-	Fingerprint string          `json:"fingerprint"`
-	Status      int             `json:"status"`
-	Body        json.RawMessage `json:"body"`
+	Fingerprint string `json:"fingerprint"`
+	Status      int    `json:"status"`
+	Body        []byte `json:"body"`
 }
 type storedState struct {
-	Teams       map[string]string         `json:"teams"`
-	Tokens      map[string]caller         `json:"tokens"`
-	Ever        map[string]bool           `json:"ever_tokens"`
-	Deployments map[string]*deployment    `json:"deployments"`
-	Releases    map[string]map[string]int `json:"releases"`
-	Advisories  map[string]*advisory      `json:"advisories"`
-	Exposures   map[string]exposure       `json:"exposures"`
-	Highest     int                       `json:"highest_day"`
-	Plans       map[string]any            `json:"plans"`
-	Idempotency map[string]idemRecord     `json:"idempotency"`
+	Teams           map[string]string         `json:"teams"`
+	Tokens          map[string]caller         `json:"tokens"`
+	Ever            map[string]bool           `json:"ever_tokens"`
+	Deployments     map[string]*deployment    `json:"deployments"`
+	Releases        map[string]map[string]int `json:"releases"`
+	Advisories      map[string]*advisory      `json:"advisories"`
+	Exposures       map[string]exposure       `json:"exposures"`
+	ExposureHistory []exposure                `json:"exposure_history"`
+	Scans           []scanRecord              `json:"scans"`
+	Changes         []changeRecord            `json:"changes"`
+	Highest         int                       `json:"highest_day"`
+	Plans           map[string]any            `json:"plans"`
+	Idempotency     map[string]idemRecord     `json:"idempotency"`
 }
 type app struct {
 	mu   sync.Mutex
@@ -89,7 +105,7 @@ type app struct {
 }
 
 func emptyState() storedState {
-	return storedState{Teams: map[string]string{}, Tokens: map[string]caller{}, Ever: map[string]bool{}, Deployments: map[string]*deployment{}, Releases: map[string]map[string]int{}, Advisories: map[string]*advisory{}, Exposures: map[string]exposure{}, Plans: map[string]any{}, Idempotency: map[string]idemRecord{}}
+	return storedState{Teams: map[string]string{}, Tokens: map[string]caller{}, Ever: map[string]bool{}, Deployments: map[string]*deployment{}, Releases: map[string]map[string]int{}, Advisories: map[string]*advisory{}, Exposures: map[string]exposure{}, ExposureHistory: []exposure{}, Scans: []scanRecord{}, Changes: []changeRecord{}, Plans: map[string]any{}, Idempotency: map[string]idemRecord{}}
 }
 func main() {
 	port := os.Getenv("PORT")
@@ -105,8 +121,8 @@ func main() {
 	}
 	a := &app{s: emptyState(), file: filepath.Join(dir, "state.json")}
 	if b, err := os.ReadFile(a.file); err == nil {
-		if err = json.Unmarshal(b, &a.s); err != nil {
-			log.Fatalf("load state: %v", err)
+		if err = json.Unmarshal(b, &a.s); err != nil || !validState(&a.s) {
+			log.Fatalf("load state: invalid or unreadable snapshot: %v", err)
 		}
 		a.s = a.s.withDefaults()
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -137,6 +153,15 @@ func (s storedState) withDefaults() storedState {
 	}
 	if s.Exposures == nil {
 		s.Exposures = d.Exposures
+	}
+	if s.ExposureHistory == nil {
+		s.ExposureHistory = d.ExposureHistory
+	}
+	if s.Scans == nil {
+		s.Scans = d.Scans
+	}
+	if s.Changes == nil {
+		s.Changes = d.Changes
 	}
 	if s.Plans == nil {
 		s.Plans = d.Plans
@@ -195,6 +220,7 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !bytes.Equal(before, after) {
 		if err := a.save(); err != nil {
 			_ = json.Unmarshal(before, &a.s)
+			_ = validState(&a.s)
 			writeError(w, 500, "internal_error", "persistence failure")
 			return
 		}
@@ -277,10 +303,27 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, "validation_failed")
 		return
 	}
+	var idemID, fp string
 	if r.Method == "POST" {
 		k := r.Header.Get("Idempotency-Key")
-		if len(k) < 1 || len(k) > 200 {
+		if utf8.RuneCountInString(k) < 1 || utf8.RuneCountInString(k) > 200 {
 			fail(w, 422, "validation_failed")
+			return
+		}
+		if !validPayload(typ, body) {
+			fail(w, 422, "validation_failed")
+			return
+		}
+		fp = fingerprint(r.Method, r.URL.Path, body)
+		idemID = callerKey(c) + "\x00" + k
+		if previous, found := a.s.Idempotency[idemID]; found {
+			if previous.Fingerprint != fp {
+				fail(w, 409, "idempotency_key_reuse")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(previous.Status)
+			_, _ = w.Write(previous.Body)
 			return
 		}
 	}
@@ -311,6 +354,149 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 	default:
 		fail(w, 404, "not_found")
 	}
+	if idemID != "" {
+		if c, ok := w.(*capture); ok {
+			status := c.status
+			if status == 0 {
+				status = 200
+			}
+			a.s.Idempotency[idemID] = idemRecord{Fingerprint: fp, Status: status, Body: append([]byte{}, c.body.Bytes()...)}
+		}
+	}
+}
+
+func callerKey(c caller) string {
+	if c.Role == "team" {
+		return "team:" + c.TeamID
+	}
+	return "role:" + c.Role
+}
+func validPayload(typ string, b []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(b, &fields) != nil || fields == nil {
+		return false
+	}
+	required := func(names ...string) bool {
+		for _, n := range names {
+			v, ok := fields[n]
+			if !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+				return false
+			}
+		}
+		return true
+	}
+	switch typ {
+	case "release":
+		var x releaseBody
+		return required("package", "version", "day") && decode(b, &x) == nil && validPkg(x.Package) && validVersion(x.Version) && x.Day >= 0
+	case "advisory":
+		var x advisoryBody
+		if !required("advisory_id", "package", "ranges", "severity", "likelihood", "day") || decode(b, &x) != nil || !validID(x.ID) || !validPkg(x.Package) || len(x.Ranges) < 1 || len(x.Ranges) > 10 || x.Severity < 0 || x.Severity > 100 || x.Likelihood < 0 || x.Likelihood > 1000 || x.Day < 0 {
+			return false
+		}
+		if !rangeObjectsValid(b) {
+			return false
+		}
+		for _, rg := range x.Ranges {
+			for _, s := range []*string{rg.Introduced, rg.Fixed} {
+				if s != nil {
+					if _, ok := policy.ParseVersion(*s); !ok {
+						return false
+					}
+				}
+			}
+			if rg.Introduced != nil && rg.Fixed != nil {
+				lo, _ := policy.ParseVersion(*rg.Introduced)
+				hi, _ := policy.ParseVersion(*rg.Fixed)
+				if !lo.Less(hi) {
+					return false
+				}
+			}
+		}
+		return true
+	case "exploit":
+		var x dayBody
+		return required("day") && decode(b, &x) == nil && x.Day >= 0
+	case "scan":
+		var x scanBody
+		if !required("day", "packages") || decode(b, &x) != nil || x.Day < 0 || x.Packages == nil {
+			return false
+		}
+		seen := map[string]bool{}
+		for _, p := range x.Packages {
+			if !validPkg(p.Package) || !validVersion(p.Version) || seen[p.Package] {
+				return false
+			}
+			seen[p.Package] = true
+		}
+		return true
+	case "change":
+		var x changeBody
+		if !required("day") || decode(b, &x) != nil || x.Day < 0 || x.Criticality == nil && x.Windows == nil {
+			return false
+		}
+		if fieldNull(fields, "criticality") || fieldNull(fields, "windows") {
+			return false
+		}
+		if x.Criticality != nil && (*x.Criticality < 1 || *x.Criticality > 5) {
+			return false
+		}
+		return x.Windows == nil || validWindows(*x.Windows)
+	case "plan":
+		var x struct {
+			Day   int `json:"day"`
+			Slots int `json:"slots"`
+		}
+		return required("day", "slots") && decode(b, &x) == nil && x.Day >= 0 && x.Slots >= 0 && x.Slots <= 1000
+	case "token":
+		var x tokenBody
+		if !required("token", "day") || decode(b, &x) != nil || x.Token == "" || x.Day < 0 || hasField(fields, "feed") || hasField(fields, "scanner") || fieldNull(fields, "team_id") || fieldNull(fields, "role") {
+			return false
+		}
+		n := 0
+		if x.TeamID != nil {
+			n++
+			if !validID(*x.TeamID) {
+				return false
+			}
+		}
+		if x.Role != nil {
+			n++
+			if *x.Role != "feed" && *x.Role != "scanner" {
+				return false
+			}
+		}
+		return n == 1
+	}
+	return false
+}
+func fieldNull(m map[string]json.RawMessage, k string) bool {
+	v, ok := m[k]
+	return ok && bytes.Equal(bytes.TrimSpace(v), []byte("null"))
+}
+func hasField(m map[string]json.RawMessage, k string) bool { _, ok := m[k]; return ok }
+func rangeObjectsValid(body []byte) bool {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil {
+		return false
+	}
+	var ranges []json.RawMessage
+	if json.Unmarshal(top["ranges"], &ranges) != nil {
+		return false
+	}
+	for _, raw := range ranges {
+		var item map[string]json.RawMessage
+		if json.Unmarshal(raw, &item) != nil || len(item) != 2 {
+			return false
+		}
+		if _, ok := item["introduced"]; !ok {
+			return false
+		}
+		if _, ok := item["fixed"]; !ok {
+			return false
+		}
+	}
+	return true
 }
 func classify(method, path string) (string, []string, map[string]bool, bool) {
 	allow := func(rs ...string) map[string]bool {
@@ -379,7 +565,7 @@ func readBody(r *http.Request) ([]byte, error) {
 	if r.Method != "POST" {
 		return nil, nil
 	}
-	b, e := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	b, e := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 	if e != nil {
 		return nil, e
 	}
@@ -401,6 +587,19 @@ func decode(b []byte, v any) error {
 	}
 	return nil
 }
+func hasRequiredTopFields(b []byte, names ...string) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(b, &fields) != nil || fields == nil {
+		return false
+	}
+	for _, name := range names {
+		value, ok := fields[name]
+		if !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return false
+		}
+	}
+	return true
+}
 
 func (a *app) testRoute(w http.ResponseWriter, r *http.Request) {
 	switch r.Method + " " + r.URL.Path {
@@ -409,7 +608,7 @@ func (a *app) testRoute(w http.ResponseWriter, r *http.Request) {
 	case "GET /_test/export":
 		writeJSON(w, 200, a.s)
 	case "POST /_test/import":
-		fail(w, 422, "validation_failed")
+		a.importState(w, r)
 	default:
 		fail(w, 404, "not_found")
 	}
@@ -434,7 +633,7 @@ type resetBody struct {
 func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 	b, e := readBody(r)
 	var x resetBody
-	if e != nil || decode(b, &x) != nil {
+	if e != nil || !hasRequiredTopFields(b, "teams", "deployments", "feed_token", "scanner_token", "ops_token") || decode(b, &x) != nil {
 		fail(w, 422, "validation_failed")
 		return
 	}
@@ -477,6 +676,217 @@ func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 	a.s = n
 	w.WriteHeader(204)
 }
+func (a *app) importState(w http.ResponseWriter, r *http.Request) {
+	b, err := readBody(r)
+	var next storedState
+	if err != nil || !hasRequiredTopFields(b, "teams", "tokens", "ever_tokens", "deployments", "releases", "advisories", "exposures", "exposure_history", "scans", "changes", "highest_day", "plans", "idempotency") || decode(b, &next) != nil || !validState(&next) {
+		fail(w, 422, "validation_failed")
+		return
+	}
+	a.s = next
+	w.WriteHeader(204)
+}
+func validState(s *storedState) bool {
+	if s.Teams == nil || s.Tokens == nil || s.Ever == nil || s.Deployments == nil || s.Releases == nil || s.Advisories == nil || s.Exposures == nil || s.ExposureHistory == nil || s.Scans == nil || s.Changes == nil || s.Plans == nil || s.Idempotency == nil || s.Highest < 0 {
+		return false
+	}
+	for _, held := range s.Ever {
+		if !held {
+			return false
+		}
+	}
+	for id, tok := range s.Teams {
+		if !validID(id) || tok == "" || !s.Ever[tok] {
+			return false
+		}
+		c, ok := s.Tokens[tok]
+		if !ok || c.Role != "team" || c.TeamID != id {
+			return false
+		}
+	}
+	for tok, c := range s.Tokens {
+		if tok == "" || !s.Ever[tok] {
+			return false
+		}
+		if c.Role == "team" {
+			if s.Teams[c.TeamID] != tok {
+				return false
+			}
+		} else if c.Role != "feed" && c.Role != "scanner" && c.Role != "ops" {
+			return false
+		}
+	}
+	for pkg, versions := range s.Releases {
+		if !validPkg(pkg) || versions == nil {
+			return false
+		}
+		for v, d := range versions {
+			if !validVersion(v) || d < 0 || d > s.Highest {
+				return false
+			}
+		}
+	}
+	for id, d := range s.Deployments {
+		if d == nil || id != d.ID || !validID(id) || s.Teams[d.TeamID] == "" || d.Criticality < 1 || d.Criticality > 5 || !validWindows(d.Windows) || d.Packages == nil {
+			return false
+		}
+		if d.LastScan != nil && (*d.LastScan < 0 || *d.LastScan > s.Highest) {
+			return false
+		}
+		for p, v := range d.Packages {
+			if !validPkg(p) || !validVersion(v) || !has(s.Releases[p], v) {
+				return false
+			}
+		}
+	}
+	for id, adv := range s.Advisories {
+		if adv == nil || id != adv.ID || !validID(id) || !validPkg(adv.Package) || adv.Severity < 0 || adv.Severity > 100 || adv.Likelihood < 0 || adv.Likelihood > 1000 || adv.Day < 0 || adv.Day > s.Highest || len(adv.RangeJSON) < 1 || len(adv.RangeJSON) > 10 {
+			return false
+		}
+		adv.Ranges = nil
+		for _, r := range adv.RangeJSON {
+			pr := policy.Range{}
+			if r.Introduced != nil {
+				v, ok := policy.ParseVersion(*r.Introduced)
+				if !ok {
+					return false
+				}
+				pr.Introduced = &v
+			}
+			if r.Fixed != nil {
+				v, ok := policy.ParseVersion(*r.Fixed)
+				if !ok {
+					return false
+				}
+				pr.Fixed = &v
+			}
+			if pr.Introduced != nil && pr.Fixed != nil && !pr.Introduced.Less(*pr.Fixed) {
+				return false
+			}
+			adv.Ranges = append(adv.Ranges, pr)
+		}
+		if adv.Exploited != nil && (*adv.Exploited < adv.Day || *adv.Exploited > s.Highest) {
+			return false
+		}
+	}
+	for key, e := range s.Exposures {
+		d := s.Deployments[e.DeploymentID]
+		adv := s.Advisories[e.AdvisoryID]
+		if key != e.DeploymentID+"/"+e.AdvisoryID || d == nil || adv == nil || e.ClosedDay != nil || e.Package != adv.Package || e.OpenedDay < 0 || e.OpenedDay > s.Highest || !has(s.Releases[e.Package], e.Version) {
+			return false
+		}
+		delay := 30
+		if adv.Severity >= 90 {
+			delay = 7
+		} else if adv.Severity < 40 {
+			delay = 180
+		} else if adv.Severity < 70 {
+			delay = 90
+		}
+		if e.FixBy != e.OpenedDay+delay {
+			return false
+		}
+		v, _ := policy.ParseVersion(d.Packages[e.Package])
+		if d.Packages[e.Package] == "" || !adv.Covers(v) {
+			return false
+		}
+	}
+	openHistory := map[string]bool{}
+	for _, e := range s.ExposureHistory {
+		d := s.Deployments[e.DeploymentID]
+		adv := s.Advisories[e.AdvisoryID]
+		if d == nil || adv == nil || e.Package != adv.Package || e.OpenedDay < 0 || e.OpenedDay > s.Highest || !has(s.Releases[e.Package], e.Version) {
+			return false
+		}
+		delay := 30
+		if adv.Severity >= 90 {
+			delay = 7
+		} else if adv.Severity < 40 {
+			delay = 180
+		} else if adv.Severity < 70 {
+			delay = 90
+		}
+		if e.FixBy != e.OpenedDay+delay {
+			return false
+		}
+		if e.ClosedDay != nil {
+			if *e.ClosedDay < e.OpenedDay || *e.ClosedDay > s.Highest {
+				return false
+			}
+		} else {
+			key := e.DeploymentID + "/" + e.AdvisoryID
+			if openHistory[key] {
+				return false
+			}
+			openHistory[key] = true
+			cur, ok := s.Exposures[key]
+			if !ok || cur.OpenedDay != e.OpenedDay || cur.FixBy != e.FixBy || cur.Version != e.Version {
+				return false
+			}
+		}
+	}
+	if len(openHistory) != len(s.Exposures) {
+		return false
+	}
+	for _, scan := range s.Scans {
+		if s.Deployments[scan.DeploymentID] == nil || scan.Day < 0 || scan.Day > s.Highest || scan.Packages == nil {
+			return false
+		}
+		for p, v := range scan.Packages {
+			if !validPkg(p) || !validVersion(v) || !has(s.Releases[p], v) {
+				return false
+			}
+		}
+	}
+	for _, change := range s.Changes {
+		if s.Deployments[change.DeploymentID] == nil || change.Day < 0 || change.Day > s.Highest || change.Criticality == nil && change.Windows == nil {
+			return false
+		}
+		if change.Criticality != nil && (*change.Criticality < 1 || *change.Criticality > 5) {
+			return false
+		}
+		if change.Windows != nil && !validWindows(*change.Windows) {
+			return false
+		}
+	}
+	for day, p := range s.Plans {
+		n, err := strconv.Atoi(day)
+		if err != nil || n < 0 || n > s.Highest || p == nil {
+			return false
+		}
+		blob, err := json.Marshal(p)
+		if err != nil {
+			return false
+		}
+		var planDoc struct {
+			Plan *struct {
+				Day      *int `json:"day"`
+				Slots    *int `json:"slots"`
+				Upgrades []struct {
+					DeploymentID string `json:"deployment_id"`
+					Package      string `json:"package"`
+					Version      string `json:"version"`
+				} `json:"upgrades"`
+			} `json:"plan"`
+		}
+		if decode(blob, &planDoc) != nil || planDoc.Plan == nil || planDoc.Plan.Day == nil || planDoc.Plan.Slots == nil || planDoc.Plan.Upgrades == nil || *planDoc.Plan.Day != n || *planDoc.Plan.Slots < 0 || *planDoc.Plan.Slots > 1000 || len(planDoc.Plan.Upgrades) > *planDoc.Plan.Slots {
+			return false
+		}
+		seen := map[string]bool{}
+		for _, u := range planDoc.Plan.Upgrades {
+			if s.Deployments[u.DeploymentID] == nil || !validPkg(u.Package) || !validVersion(u.Version) || !has(s.Releases[u.Package], u.Version) || s.Releases[u.Package][u.Version] > n || seen[u.DeploymentID+"/"+u.Package] {
+				return false
+			}
+			seen[u.DeploymentID+"/"+u.Package] = true
+		}
+	}
+	for key, v := range s.Idempotency {
+		if key == "" || len(v.Fingerprint) != 64 || v.Status < 100 || v.Status > 599 || len(v.Body) == 0 || !json.Valid(v.Body) {
+			return false
+		}
+	}
+	return true
+}
 
 type releaseBody struct {
 	Package string `json:"package"`
@@ -504,6 +914,13 @@ func (a *app) release(w http.ResponseWriter, r *http.Request, b []byte) {
 	a.s.Releases[x.Package][x.Version] = x.Day
 	a.s.Highest = x.Day
 	writeJSON(w, 201, map[string]any{"release": map[string]any{"package": x.Package, "version": x.Version, "day": x.Day}})
+}
+func clonePackages(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 func has(m map[string]int, k string) bool { _, ok := m[k]; return ok }
 func validVersion(s string) bool          { _, ok := policy.ParseVersion(s); return ok }
@@ -561,6 +978,9 @@ func (a *app) createAdvisory(w http.ResponseWriter, b []byte) {
 		adv.Ranges = append(adv.Ranges, pr)
 	}
 	a.s.Advisories[x.ID] = adv
+	for id := range a.s.Deployments {
+		a.reconcile(id, x.Day)
+	}
 	a.s.Highest = x.Day
 	writeJSON(w, 201, map[string]any{"advisory": a.advisoryJSON(adv)})
 }
@@ -627,6 +1047,7 @@ func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
 	d := a.s.Deployments[id]
 	d.Packages = next
 	d.LastScan = &x.Day
+	a.s.Scans = append(a.s.Scans, scanRecord{DeploymentID: id, Day: x.Day, Packages: clonePackages(next)})
 	a.reconcile(id, x.Day)
 	a.s.Highest = x.Day
 	writeJSON(w, 200, map[string]any{"deployment": a.deploymentJSON(d)})
@@ -638,7 +1059,25 @@ func (a *app) reconcile(dep string, day int) {
 			adv := a.s.Advisories[e.AdvisoryID]
 			v, _ := policy.ParseVersion(d.Packages[adv.Package])
 			if d.Packages[adv.Package] == "" || !adv.Covers(v) {
+				closed := day
+				for i := len(a.s.ExposureHistory) - 1; i >= 0; i-- {
+					h := &a.s.ExposureHistory[i]
+					if h.DeploymentID == e.DeploymentID && h.AdvisoryID == e.AdvisoryID && h.ClosedDay == nil {
+						h.ClosedDay = &closed
+						break
+					}
+				}
 				delete(a.s.Exposures, k)
+			} else {
+				e.Version = d.Packages[adv.Package]
+				a.s.Exposures[k] = e
+				for i := len(a.s.ExposureHistory) - 1; i >= 0; i-- {
+					h := &a.s.ExposureHistory[i]
+					if h.DeploymentID == e.DeploymentID && h.AdvisoryID == e.AdvisoryID && h.ClosedDay == nil {
+						h.Version = e.Version
+						break
+					}
+				}
 			}
 		}
 	}
@@ -656,7 +1095,8 @@ func (a *app) reconcile(dep string, day int) {
 				} else if adv.Severity < 70 {
 					days = 90
 				}
-				a.s.Exposures[key] = exposure{dep, aid, adv.Package, ver, day, day + days}
+				a.s.Exposures[key] = exposure{DeploymentID: dep, AdvisoryID: aid, Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days}
+				a.s.ExposureHistory = append(a.s.ExposureHistory, exposure{DeploymentID: dep, AdvisoryID: aid, Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days})
 			}
 		}
 	}
@@ -689,6 +1129,17 @@ func (a *app) change(w http.ResponseWriter, b []byte, id string) {
 	if x.Windows != nil {
 		d.Windows = append([]int{}, (*x.Windows)...)
 	}
+	var crit *int
+	if x.Criticality != nil {
+		v := *x.Criticality
+		crit = &v
+	}
+	var windows *[]int
+	if x.Windows != nil {
+		v := append([]int{}, (*x.Windows)...)
+		windows = &v
+	}
+	a.s.Changes = append(a.s.Changes, changeRecord{DeploymentID: id, Day: x.Day, Criticality: crit, Windows: windows})
 	a.s.Highest = x.Day
 	writeJSON(w, 200, map[string]any{"deployment": a.deploymentJSON(d)})
 }
@@ -726,10 +1177,96 @@ func (a *app) getAdvisory(w http.ResponseWriter, id string) {
 }
 
 func (a *app) getExposures(w http.ResponseWriter, r *http.Request, c caller) {
-	writeJSON(w, 200, map[string]any{"exposures": []any{}, "has_more": false})
+	q := r.URL.Query()
+	limit := 100
+	if values, ok := q["limit"]; ok {
+		if len(values) != 1 || !regexp.MustCompile(`^[0-9]+$`).MatchString(values[0]) {
+			fail(w, 422, "validation_failed")
+			return
+		}
+		n, err := strconv.Atoi(values[0])
+		if err != nil || n < 1 || n > 500 {
+			fail(w, 422, "validation_failed")
+			return
+		}
+		limit = n
+	}
+	after := ""
+	afterDeployment, afterAdvisory := "", ""
+	if values, ok := q["after"]; ok {
+		if len(values) != 1 || !validPathCursor(values[0]) {
+			fail(w, 422, "validation_failed")
+			return
+		}
+		after = values[0]
+		parts := strings.Split(after, "/")
+		afterDeployment, afterAdvisory = parts[0], parts[1]
+	}
+	depFilter := ""
+	if values, ok := q["deployment_id"]; ok {
+		if len(values) != 1 {
+			fail(w, 422, "validation_failed")
+			return
+		}
+		depFilter = values[0]
+		d, exists := a.s.Deployments[depFilter]
+		if !validID(depFilter) || !exists || c.Role == "team" && d.TeamID != c.TeamID {
+			fail(w, 404, "not_found")
+			return
+		}
+	}
+	rows := make([]exposure, 0, len(a.s.Exposures))
+	for _, e := range a.s.Exposures {
+		d := a.s.Deployments[e.DeploymentID]
+		if depFilter != "" && e.DeploymentID != depFilter {
+			continue
+		}
+		if c.Role == "team" && d.TeamID != c.TeamID {
+			continue
+		}
+		if after != "" && !(e.DeploymentID > afterDeployment || e.DeploymentID == afterDeployment && e.AdvisoryID > afterAdvisory) {
+			continue
+		}
+		rows = append(rows, e)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].DeploymentID != rows[j].DeploymentID {
+			return rows[i].DeploymentID < rows[j].DeploymentID
+		}
+		return rows[i].AdvisoryID < rows[j].AdvisoryID
+	})
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, e := range rows {
+		adv := a.s.Advisories[e.AdvisoryID]
+		out = append(out, map[string]any{"deployment_id": e.DeploymentID, "advisory_id": e.AdvisoryID, "package": e.Package, "version": e.Version, "opened_day": e.OpenedDay, "fix_by": e.FixBy, "exploited": adv.Exploited != nil, "overdue": a.s.Highest > e.FixBy})
+	}
+	writeJSON(w, 200, map[string]any{"exposures": out, "has_more": hasMore})
 }
 func (a *app) summary(w http.ResponseWriter) {
-	writeJSON(w, 200, map[string]any{"day": a.s.Highest, "open_exposures": len(a.s.Exposures), "overdue": 0, "exploited_open": 0, "risk": 0})
+	overdue, exploited, risk := 0, 0, 0
+	for _, e := range a.s.Exposures {
+		adv := a.s.Advisories[e.AdvisoryID]
+		d := a.s.Deployments[e.DeploymentID]
+		if a.s.Highest > e.FixBy {
+			overdue++
+		}
+		if adv.Exploited != nil && *adv.Exploited <= a.s.Highest {
+			exploited++
+		}
+		weight := d.Criticality * adv.Severity
+		if adv.Exploited != nil && *adv.Exploited <= a.s.Highest {
+			weight *= 10
+		}
+		if a.s.Highest > e.FixBy {
+			weight *= 5
+		}
+		risk += weight
+	}
+	writeJSON(w, 200, map[string]any{"day": a.s.Highest, "open_exposures": len(a.s.Exposures), "overdue": overdue, "exploited_open": exploited, "risk": risk})
 }
 
 type tokenBody struct {
@@ -775,12 +1312,12 @@ func (a *app) token(w http.ResponseWriter, b []byte) {
 		who.Role = *x.Role
 		resp["role"] = *x.Role
 	}
-	if who.Role == "team" && a.s.Teams[who.TeamID] == "" {
-		fail(w, 404, "not_found")
-		return
-	}
 	if x.Day < a.s.Highest {
 		fail(w, 409, "stale_time")
+		return
+	}
+	if who.Role == "team" && a.s.Teams[who.TeamID] == "" {
+		fail(w, 404, "not_found")
 		return
 	}
 	if a.s.Ever[x.Token] {

@@ -2,6 +2,7 @@ FROM golang:1.23-alpine AS build
 WORKDIR /src
 COPY go.mod ./
 COPY *.go ./
+COPY policy/ ./policy/
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/exposure .
 
 FROM scratch
