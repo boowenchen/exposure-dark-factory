@@ -349,3 +349,33 @@ func TestCompiledSearchMatchesReference(t *testing.T) {
 	}
 	t.Logf("%d searches compared, %d with a set of 2+ upgrades", compared, found)
 }
+
+// legalOne agrees with legal on single upgrades.
+func TestLegalOneMatchesLegal(t *testing.T) {
+	r := rand.New(rand.NewSource(5))
+	n := 0
+	for trial := 0; trial < 3000; trial++ {
+		in := reqInput(r)
+		s := newState(in)
+		pre := Baseline(in)
+		for _, u := range pre[:r.Intn(len(pre)+1)] {
+			if set := (map[Pkg]Version{u.Pkg: u.Version}); s.legal(u.DeploymentID, set) {
+				s.add(u.DeploymentID, set)
+			}
+		}
+		for id, d := range in.Deployments {
+			for p, run := range d.Packages {
+				for v := run - 1; v <= run+5; v++ {
+					a, b := s.legalOne(id, p, v), s.legal(id, map[Pkg]Version{p: v})
+					if a != b {
+						t.Fatalf("trial %d %s %v %d: legalOne %v, legal %v", trial, id, p, v, a, b)
+					}
+					if a {
+						n++
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d legal single upgrades agreed", n)
+}

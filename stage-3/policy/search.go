@@ -389,3 +389,40 @@ func (s *pstate) findSet(id string, pkg Pkg, closers []Version, minimal bool) (m
 	}
 	return set, true
 }
+
+// legalOne reports whether rule 3 lets one upgrade of deployment id join the plan, using
+// the compiled deployment: a value the viability filter dropped is never legal alone.
+func (s *pstate) legalOne(id string, p Pkg, v Version) bool {
+	d := s.in.Deployments[id]
+	if d == nil || !d.Plannable(s.in.Day) || s.has(id, p) {
+		return false
+	}
+	run, ok := d.Packages[p]
+	if !ok || v <= run {
+		return false
+	}
+	if (!p.Shared() || !s.shared[slotKey{p, v}]) && s.used >= s.in.Slots {
+		return false
+	}
+	c := s.compile(id)
+	i := c.pos[p]
+	k := sort.Search(len(c.vers[i]), func(k int) bool { return k >= 1 && c.vers[i][k] >= v })
+	if k >= len(c.vers[i]) || c.vers[i][k] != v || !c.viable[i][k] {
+		return false
+	}
+	// Only requirements of p at v, and requirements on p, can break.
+	for _, r := range c.req[i][k] {
+		if r.q < 0 {
+			return false
+		}
+		if !r.r.Contains(c.vers[r.q][0]) {
+			return false
+		}
+	}
+	for _, h := range c.users[i] {
+		if r, has := c.on(h, 0, i); has && !r.Contains(v) {
+			return false
+		}
+	}
+	return true
+}

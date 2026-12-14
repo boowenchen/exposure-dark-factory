@@ -191,7 +191,7 @@ func ChooseStats(in *Input, p Params) ([]Upgrade, bool) {
 			continue
 		}
 		set := map[Pkg]Version{u.Pkg: u.Version}
-		if s.legal(u.DeploymentID, set) {
+		if s.legalOne(u.DeploymentID, u.Pkg, u.Version) {
 			s.add(u.DeploymentID, set)
 		} else if more, ok := s.findSet(u.DeploymentID, u.Pkg, []Version{u.Version}, true); ok {
 			s.add(u.DeploymentID, more)

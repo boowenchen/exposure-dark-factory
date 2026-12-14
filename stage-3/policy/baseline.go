@@ -127,9 +127,8 @@ func (s *pstate) complete(list []entry) {
 				}
 				ok := false
 				for _, v := range c.closers {
-					set := map[Pkg]Version{c.pkg: v}
-					if s.legal(c.dep, set) {
-						s.add(c.dep, set)
+					if s.legalOne(c.dep, c.pkg, v) {
+						s.add(c.dep, map[Pkg]Version{c.pkg: v})
 						added, ok = true, true
 						break
 					}
