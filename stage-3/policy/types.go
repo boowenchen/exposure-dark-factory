@@ -12,7 +12,7 @@
 // Wiring in the service:
 //
 //	ups := policy.Plan(in)
-//	if policy.Check(in, ups) != nil {
+//	if err := policy.Check(in, ups); err != nil && !errors.Is(err, policy.ErrUndecided) {
 //	        ups = policy.Baseline(in)
 //	}
 //

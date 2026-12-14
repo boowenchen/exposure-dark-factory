@@ -307,3 +307,45 @@ func multi(ups []Upgrade) bool {
 	}
 	return false
 }
+
+// The compiled findSet agrees with the reference search: same existence, same minimal set.
+func TestCompiledSearchMatchesReference(t *testing.T) {
+	r := rand.New(rand.NewSource(11))
+	compared, found := 0, 0
+	for trial := 0; trial < 3000; trial++ {
+		in := reqInput(r)
+		in.Slots += 2
+		s := newState(in)
+		pre := Baseline(in)
+		for _, u := range pre[:r.Intn(len(pre)+1)] {
+			s.add(u.DeploymentID, map[Pkg]Version{u.Pkg: u.Version})
+		}
+		ids := make([]string, 0, len(in.Deployments))
+		for id := range in.Deployments {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			for _, p := range sortedPkgs(in.Deployments[id]) {
+				closers := newer(s.tg[p], in.Deployments[id].Packages[p])
+				if len(closers) == 0 {
+					continue
+				}
+				closers = closers[r.Intn(len(closers)):]
+				for _, minimal := range []bool{false, true} {
+					a, okA := s.findSet(id, p, closers, minimal)
+					b, okB := s.findSetRef(id, p, closers, minimal)
+					compared++
+					if okA != okB || (minimal && setKey(a) != setKey(b)) {
+						t.Fatalf("trial %d %s %v minimal=%v: compiled %v %v, reference %v %v",
+							trial, id, p, minimal, a, okA, b, okB)
+					}
+					if okA && len(a) > 1 {
+						found++
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d searches compared, %d with a set of 2+ upgrades", compared, found)
+}

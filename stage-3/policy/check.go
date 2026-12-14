@@ -1,9 +1,16 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 )
+
+// ErrUndecided is wrapped by Check's error when a rule-4 search was cut by a search limit:
+// no violation was found, but rule 4 could not be confirmed either. The plan already passed
+// every other check. A service keeps such a plan rather than replacing it with Baseline,
+// whose own searches face the same limits.
+var ErrUndecided = errors.New("rule 4 undecided: search limit reached")
 
 // Check holds ups to rules 3 and 4 as stage 3 states them (requirements hold after each
 // deployment's upgrades are carried out together; rule 4 over sets of one deployment's
@@ -128,7 +135,7 @@ func Check(in *Input, ups []Upgrade) error {
 						st.used, in.Slots, id, setKey(set), a.ID)
 				}
 				if st.undecided {
-					return fmt.Errorf("rule 4 undecided: search budget ran out on %s %v", id, pkg)
+					return fmt.Errorf("%w on %s %v", ErrUndecided, id, pkg)
 				}
 			}
 		}

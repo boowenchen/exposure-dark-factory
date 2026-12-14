@@ -4,29 +4,35 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // SearchBudget bounds the nodes one set search may visit. Reaching it is reported as
 // "undecided", never as "no set exists".
-const SearchBudget = 200000
+const SearchBudget = 200000 // findSetRef only
 
 // pstate is a plan being built: its upgrades, the moves per deployment, the shared slots
 // taken and the slots used.
 type pstate struct {
-	in        *Input
-	tg        map[Pkg][]Version
-	ri        reqIndex
-	pkgs      map[string][]Pkg
-	moved     map[string]map[Pkg]Version
-	shared    map[slotKey]bool
-	used      int
-	ups       []Upgrade
-	undecided bool // some search hit SearchBudget
+	in          *Input
+	tg          map[Pkg][]Version
+	ri          reqIndex
+	pkgs        map[string][]Pkg
+	moved       map[string]map[Pkg]Version
+	shared      map[slotKey]bool
+	used        int
+	ups         []Upgrade
+	undecided   bool // some search hit a limit
+	comp        map[string]*dcomp
+	sharedCount map[Pkg]int // shared slots taken per package
+	nodes       int
+	start       time.Time
 }
 
 func newState(in *Input) *pstate {
 	return &pstate{in: in, tg: targets(in), ri: indexRequires(in), pkgs: map[string][]Pkg{},
-		moved: map[string]map[Pkg]Version{}, shared: map[slotKey]bool{}}
+		moved: map[string]map[Pkg]Version{}, shared: map[slotKey]bool{}, start: time.Now(),
+		sharedCount: map[Pkg]int{}}
 }
 
 func (s *pstate) depPkgs(id string) []Pkg {
@@ -36,6 +42,15 @@ func (s *pstate) depPkgs(id string) []Pkg {
 		s.pkgs[id] = ps
 	}
 	return ps
+}
+
+// depShared is the number of shared slots taken on the packages deployment id runs.
+func (s *pstate) depShared(id string) int {
+	n := 0
+	for _, p := range s.depPkgs(id) {
+		n += s.sharedCount[p]
+	}
+	return n
 }
 
 func (s *pstate) has(id string, p Pkg) bool {
@@ -115,8 +130,9 @@ func (s *pstate) add(id string, set map[Pkg]Version) {
 	for _, p := range keys {
 		v := set[p]
 		s.moved[id][p] = v
-		if p.Shared() {
+		if p.Shared() && !s.shared[slotKey{p, v}] {
 			s.shared[slotKey{p, v}] = true
+			s.sharedCount[p]++
 		}
 		s.ups = append(s.ups, Upgrade{id, p, v})
 	}
@@ -167,7 +183,8 @@ func sortedKeys(m map[Pkg]Version) []Pkg {
 	return keys
 }
 
-// findSet looks for a set of upgrades of deployment id that rule 3 lets join the plan
+// findSetRef is the first, uncompiled set search, kept as the reference the compiled
+// findSet is tested against. It looks for a set of upgrades of deployment id that rule 3 lets join the plan
 // together and that moves pkg to one of closers. With minimal, the set has the fewest
 // upgrades, ties broken by setLess; otherwise any set. ok=false with s.undecided set means
 // the search budget ran out.
@@ -177,7 +194,7 @@ func sortedKeys(m map[Pkg]Version) []Pkg {
 // search branches on exactly those choices for the first broken requirement, and slots only
 // grow as a set grows. Every legal set therefore contains a legal set the search reaches,
 // and a minimal legal set is reached itself.
-func (s *pstate) findSet(id string, pkg Pkg, closers []Version, minimal bool) (map[Pkg]Version, bool) {
+func (s *pstate) findSetRef(id string, pkg Pkg, closers []Version, minimal bool) (map[Pkg]Version, bool) {
 	d := s.in.Deployments[id]
 	if d == nil || !d.Plannable(s.in.Day) || s.has(id, pkg) {
 		return nil, false

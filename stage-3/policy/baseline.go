@@ -102,27 +102,50 @@ func walkList(in *Input, tg map[Pkg][]Version) []entry {
 // first exposure on the list that such a set closes, and walk again. Stop when there is
 // none. When it stops with a slot free, no set of one deployment closes an open exposure
 // (rule 4), unless a search ran out of budget (s.undecided).
+//
+// Failed tries are remembered with a stamp of what could change their outcome: a single
+// upgrade only becomes legal when its deployment's moves change or a shared slot of its
+// package appears (slots used only grow); a set only when the deployment's moves change or a
+// shared slot of one of its packages appears.
 func (s *pstate) complete(list []entry) {
+	type stamp struct{ moves, shared int }
+	walkFail := make([]stamp, len(list))
+	setFail := make([]stamp, len(list))
+	for i := range list {
+		walkFail[i], setFail[i] = stamp{-1, -1}, stamp{-1, -1}
+	}
 	for {
 		for added := true; added; {
 			added = false
-			for _, c := range list {
+			for i, c := range list {
 				if s.has(c.dep, c.pkg) {
 					continue
 				}
+				st := stamp{len(s.moved[c.dep]), s.sharedCount[c.pkg]}
+				if walkFail[i] == st {
+					continue
+				}
+				ok := false
 				for _, v := range c.closers {
 					set := map[Pkg]Version{c.pkg: v}
 					if s.legal(c.dep, set) {
 						s.add(c.dep, set)
-						added = true
+						added, ok = true, true
 						break
 					}
+				}
+				if !ok {
+					walkFail[i] = st
 				}
 			}
 		}
 		found := false
-		for _, c := range list {
+		for i, c := range list {
 			if s.has(c.dep, c.pkg) {
+				continue
+			}
+			st := stamp{len(s.moved[c.dep]), s.depShared(c.dep)}
+			if setFail[i] == st {
 				continue
 			}
 			if set, ok := s.findSet(c.dep, c.pkg, c.closers, true); ok {
@@ -130,6 +153,7 @@ func (s *pstate) complete(list []entry) {
 				found = true
 				break
 			}
+			setFail[i] = st
 		}
 		if !found {
 			return
