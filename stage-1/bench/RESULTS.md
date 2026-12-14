@@ -13,3 +13,17 @@ The world itself checks every plan against rules 3 and 4; `policy.Check` re-chec
 
 Plan time is the Go policy alone (`Choose` + nothing else), measured in-process on this host;
 service-side input building, persistence and serialization are not included.
+
+## v2: MinGap 5 (charge every deferral at least 5 days)
+
+Plans are congested (more closable pairs than slots), so a deferred exposure usually waits
+longer than its deployment's next window, and fix-by days falling inside that wait matter.
+Sweep on dev seeds 1-3, loss relative to v1 (MinGap 1): MinGap 2: 0.864, 3: 0.822, 4: 0.811,
+**5: 0.807**, 6: 0.818, 7: 0.824, 14: 0.837, 30: 0.866, 60: 0.921. ExploitHorizon is flat
+(10: 1.018, 90: 0.991, ∞: 0.986 at MinGap 1; 90 at MinGap 4: 1.006 vs 30), so it stays 30.
+
+| Revision | Seeds | Size | Ratio vs §14 baseline | Invalid plans | Plan time p50 / max |
+|---|---|---|---|---|---|
+| v1 | 101-105 (held-out) | default | mean 0.620 (0.576-0.673) | 0 | — |
+| v2 | 101-105 (held-out) | default | mean 0.513 (0.479-0.555) | 0 | — |
+| v2 | 201 (held-out) | largest | 0.382 (91,098,658 vs 238,200,784) | 0 | 1.3 ms / 5.2 ms |

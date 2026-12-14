@@ -6,7 +6,7 @@ default /srv/df/released/stage-1); nothing of it is copied here. The model servi
 only what the world's quarter play needs: releases, advisories, exploit flags, scans, changes,
 tokens, plans and the exposure list. It is a measuring device, not the product.
 
-    python3 bench/sim.py --seeds 1-5 --policies baseline,plan [--size default|largest]
+    python3 bench/sim.py --seeds 1-5 --policies "baseline;plan" [--size default|largest]
 """
 from __future__ import annotations
 
@@ -166,7 +166,7 @@ def seeds(text: str) -> list[int]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seeds", default="1-3")
-    parser.add_argument("--policies", default="baseline,plan")
+    parser.add_argument("--policies", default="baseline;plan", help="; separated; name or name:{json params}")
     parser.add_argument("--size", default="default", choices=("default", "largest"))
     parser.add_argument("--extra", default="{}", help="JSON params for the plan policy")
     args = parser.parse_args()
@@ -176,7 +176,7 @@ def main() -> None:
     for seed in seeds(args.seeds):
         quarter = world.make_quarter(seed, **sizes)
         row = {"seed": seed}
-        for policy in args.policies.split(","):
+        for policy in args.policies.split(";"):
             model = Model(planner, policy.split(":")[0],
                           json.loads(policy.split(":", 1)[1]) if ":" in policy
                           else json.loads(args.extra))
@@ -196,7 +196,7 @@ def main() -> None:
         results.append(row)
         print(json.dumps(row), flush=True)
     planner.close()
-    names = args.policies.split(",")
+    names = args.policies.split(";")
     base = names[0]
     for name in names[1:]:
         ratios = [r[name]["loss"] / r[base]["loss"] for r in results

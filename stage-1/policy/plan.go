@@ -16,7 +16,7 @@ type Params struct {
 }
 
 // DefaultParams are the measured defaults (see bench/RESULTS.md).
-var DefaultParams = Params{ExploitHorizon: 30, MinGap: 1}
+var DefaultParams = Params{ExploitHorizon: 30, MinGap: 5}
 
 // Plan is the service's policy: Choose with DefaultParams.
 func Plan(in *Input) []Upgrade { return Choose(in, DefaultParams) }
