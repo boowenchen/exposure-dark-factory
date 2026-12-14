@@ -7,5 +7,6 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/exposure .
 FROM scratch
 COPY --from=build /out/exposure /exposure
 ENV PORT=8080
+ENV DATA_DIR=/data
 EXPOSE 8080
 ENTRYPOINT ["/exposure"]
