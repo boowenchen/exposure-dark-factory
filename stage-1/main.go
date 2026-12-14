@@ -6,13 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"math/big"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -100,9 +98,14 @@ type storedState struct {
 	Idempotency     map[string]idemRecord     `json:"idempotency"`
 }
 type app struct {
-	mu   sync.Mutex
-	s    storedState
-	file string
+	mu      sync.RWMutex
+	s       storedState
+	file    string
+	wal     *os.File
+	seq     uint64
+	writes  chan *writeJob
+	stop    chan struct{}
+	stopped chan struct{}
 }
 
 func emptyState() storedState {
@@ -120,14 +123,9 @@ func main() {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		log.Fatal(err)
 	}
-	a := &app{s: emptyState(), file: filepath.Join(dir, "state.json")}
-	if b, err := os.ReadFile(a.file); err == nil {
-		if err = json.Unmarshal(b, &a.s); err != nil || !validState(&a.s) {
-			log.Fatalf("load state: invalid or unreadable snapshot: %v", err)
-		}
-		a.s = a.s.withDefaults()
-	} else if !errors.Is(err, os.ErrNotExist) {
-		log.Fatal(err)
+	a, err := openApp(dir)
+	if err != nil {
+		log.Fatalf("load state: %v", err)
 	}
 	log.Printf("exposure listening on :%s (DATA_DIR=%s)", port, dir)
 	log.Fatal(http.ListenAndServe(":"+port, a))
@@ -172,66 +170,45 @@ func (s storedState) withDefaults() storedState {
 	}
 	return s
 }
-func (a *app) save() error {
-	b, err := json.Marshal(a.s)
-	if err != nil {
-		return err
-	}
-	if err = os.MkdirAll(filepath.Dir(a.file), 0755); err != nil {
-		return err
-	}
-	tmp := a.file + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	if _, err = f.Write(b); err == nil {
-		err = f.Sync()
-	}
-	ce := f.Close()
-	if err == nil {
-		err = ce
-	}
-	if err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err = os.Rename(tmp, a.file); err != nil {
-		return err
-	}
-	d, err := os.Open(filepath.Dir(a.file))
-	if err != nil {
-		return err
-	}
-	err = d.Sync()
-	_ = d.Close()
-	return err
-}
 func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" && r.URL.Path == "/health" {
 		writeJSON(w, 200, map[string]any{"status": "ok"})
 		return
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	before, _ := json.Marshal(a.s)
-	cw := &capture{h: make(http.Header)}
-	a.route(cw, r)
-	after, _ := json.Marshal(a.s)
-	if !bytes.Equal(before, after) {
-		if err := a.save(); err != nil {
-			_ = json.Unmarshal(before, &a.s)
-			_ = validState(&a.s)
-			writeError(w, 500, "internal_error", "persistence failure")
-			return
-		}
+	if r.Method == http.MethodGet {
+		a.mu.RLock()
+		cw := &capture{h: make(http.Header)}
+		a.route(cw, r)
+		a.mu.RUnlock()
+		writeCapture(w, cw)
+		return
 	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+	if err != nil {
+		fail(w, 422, "validation_failed")
+		return
+	}
+	job := &writeJob{method: r.Method, target: r.URL.RequestURI(), header: r.Header.Clone(), body: body, done: make(chan *capture, 1)}
+	select {
+	case a.writes <- job:
+	case <-a.stop:
+		writeError(w, 503, "unavailable", "service stopping")
+		return
+	}
+	writeCapture(w, <-job.done)
+}
+
+func writeCapture(w http.ResponseWriter, cw *capture) {
 	for k, v := range cw.h {
 		for _, x := range v {
 			w.Header().Add(k, x)
 		}
 	}
-	w.WriteHeader(cw.status)
+	status := cw.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	w.WriteHeader(status)
 	if cw.body.Len() > 0 {
 		_, _ = w.Write(cw.body.Bytes())
 	}
@@ -316,7 +293,10 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		canonical, canonicalErr := canonicalJSON(body)
-		if canonicalErr != nil { fail(w,422,"validation_failed"); return }
+		if canonicalErr != nil {
+			fail(w, 422, "validation_failed")
+			return
+		}
 		fp = fingerprint(r.Method, r.URL.Path, canonical)
 		idemID = callerKey(c) + "\x00" + k
 		if previous, found := a.s.Idempotency[idemID]; found {
@@ -1408,23 +1388,55 @@ func fingerprint(method, path string, b []byte) string {
 
 // canonicalJSON hashes the parsed JSON value: object key order, insignificant
 // whitespace and equivalent integer spellings do not change request identity.
-func canonicalJSON(body []byte) ([]byte,error) {
-	d:=json.NewDecoder(bytes.NewReader(body));d.UseNumber();var value any
-	if err:=d.Decode(&value);err!=nil{return nil,err};var extra any;if err:=d.Decode(&extra);err!=io.EOF{return nil,errors.New("trailing JSON")}
-	normalized,err:=normalizeJSON(value);if err!=nil{return nil,err};return json.Marshal(normalized)
+func canonicalJSON(body []byte) ([]byte, error) {
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.UseNumber()
+	var value any
+	if err := d.Decode(&value); err != nil {
+		return nil, err
+	}
+	var extra any
+	if err := d.Decode(&extra); err != io.EOF {
+		return nil, errors.New("trailing JSON")
+	}
+	normalized, err := normalizeJSON(value)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(normalized)
 }
-func normalizeJSON(value any)(any,error){
-	switch v:=value.(type){
+func normalizeJSON(value any) (any, error) {
+	switch v := value.(type) {
 	case json.Number:
-		n,ok:=new(big.Int).SetString(v.String(),10);if !ok{return nil,errors.New("non-integer number")};return json.Number(n.String()),nil
+		n, ok := new(big.Int).SetString(v.String(), 10)
+		if !ok {
+			return nil, errors.New("non-integer number")
+		}
+		return json.Number(n.String()), nil
 	case []any:
-		out:=make([]any,len(v));for i,item:=range v{x,err:=normalizeJSON(item);if err!=nil{return nil,err};out[i]=x};return out,nil
+		out := make([]any, len(v))
+		for i, item := range v {
+			x, err := normalizeJSON(item)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = x
+		}
+		return out, nil
 	case map[string]any:
-		out:=make(map[string]any,len(v));for key,item:=range v{x,err:=normalizeJSON(item);if err!=nil{return nil,err};out[key]=x};return out,nil
-	default:return value,nil
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			x, err := normalizeJSON(item)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = x
+		}
+		return out, nil
+	default:
+		return value, nil
 	}
 }
 
-var _ = fmt.Sprintf
 var _ = fingerprint
 var _ = validPathCursor
