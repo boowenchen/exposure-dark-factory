@@ -2,7 +2,7 @@ package policy
 
 import "sort"
 
-// Weight is an open exposure's weight on day d (spec §11).
+// Weight is an open exposure's weight on day d (stage-1 spec §11).
 func Weight(criticality int, a *Advisory, fixBy, d int) int64 {
 	w := int64(criticality) * int64(a.Severity)
 	if a.ExploitedDay != nil && *a.ExploitedDay <= d {
@@ -14,15 +14,27 @@ func Weight(criticality int, a *Advisory, fixBy, d int) int64 {
 	return w
 }
 
-// sortedReleases returns each package's released versions, oldest first, without repeats.
-func sortedReleases(in *Input) map[string][]Version {
-	out := make(map[string][]Version, len(in.Releases))
-	for pkg, vs := range in.Releases {
-		cp := append([]Version(nil), vs...)
-		sort.Slice(cp, func(i, j int) bool { return cp[i].Less(cp[j]) })
-		uniq := cp[:0]
-		for i, v := range cp {
-			if i == 0 || v != cp[i-1] {
+// targets returns each package's released versions that are not yanked, oldest first,
+// without repeats: the versions rule 3 lets a plan move to.
+func targets(in *Input) map[Pkg][]Version {
+	out := make(map[Pkg][]Version, len(in.Releases))
+	for pkg, rs := range in.Releases {
+		yanked := map[Version]bool{}
+		for _, r := range rs {
+			if r.Yanked {
+				yanked[r.Version] = true
+			}
+		}
+		var vs []Version
+		for _, r := range rs {
+			if !yanked[r.Version] {
+				vs = append(vs, r.Version)
+			}
+		}
+		sort.Slice(vs, func(i, j int) bool { return vs[i] < vs[j] })
+		uniq := vs[:0]
+		for i, v := range vs {
+			if i == 0 || v != vs[i-1] {
 				uniq = append(uniq, v)
 			}
 		}
@@ -33,35 +45,41 @@ func sortedReleases(in *Input) map[string][]Version {
 
 // newer returns the versions of sorted strictly newer than v (a suffix of sorted).
 func newer(sorted []Version, v Version) []Version {
-	i := sort.Search(len(sorted), func(i int) bool { return v.Less(sorted[i]) })
+	i := sort.Search(len(sorted), func(i int) bool { return sorted[i] > v })
 	return sorted[i:]
 }
 
-// Baseline is the starting policy of spec §14, exactly.
+// Baseline is the stage-2 starting policy, exactly: stage-1 §14 with packages in their
+// ecosystems, slots counted as in "Plans", frozen deployments and yanked releases left out,
+// each upgrade to the oldest version that closes the exposure within slots, an exposure no
+// such version closes passed over, and the walk going on to the end of the list.
 func Baseline(in *Input) []Upgrade {
-	rel := sortedReleases(in)
+	tg := targets(in)
 	type cand struct {
 		dep, adv string
-		pkg      string
+		pkg      Pkg
 		w        int64
-		target   Version
+		closers  []Version // newer targets outside every range, oldest first
 	}
 	var cands []cand
 	for _, e := range in.Exposures {
 		d, a := in.Deployments[e.DeploymentID], in.Advisories[e.AdvisoryID]
-		if d == nil || a == nil || !d.Windows[in.Day%7] {
+		if d == nil || a == nil || !d.Plannable(in.Day) {
 			continue
 		}
-		running, ok := d.Packages[a.Package]
+		running, ok := d.Packages[a.Pkg]
 		if !ok {
 			continue
 		}
-		for _, v := range newer(rel[a.Package], running) {
-			if !a.Covers(v) { // the oldest newer release outside every range
-				cands = append(cands, cand{e.DeploymentID, e.AdvisoryID, a.Package,
-					Weight(d.Criticality, a, e.FixBy, in.Day), v})
-				break
+		var closers []Version
+		for _, v := range newer(tg[a.Pkg], running) {
+			if !a.Covers(v) {
+				closers = append(closers, v)
 			}
+		}
+		if len(closers) > 0 {
+			cands = append(cands, cand{e.DeploymentID, e.AdvisoryID, a.Pkg,
+				Weight(d.Criticality, a, e.FixBy, in.Day), closers})
 		}
 	}
 	sort.Slice(cands, func(i, j int) bool {
@@ -73,19 +91,34 @@ func Baseline(in *Input) []Upgrade {
 		}
 		return cands[i].adv < cands[j].adv
 	})
-	type pair struct{ dep, pkg string }
+	type pair struct {
+		dep string
+		pkg Pkg
+	}
 	done := map[pair]bool{}
+	slots := map[slotKey]bool{}
+	used := 0
 	ups := []Upgrade{}
 	for _, c := range cands {
-		if len(ups) >= in.Slots {
-			break
-		}
 		p := pair{c.dep, c.pkg}
 		if done[p] {
 			continue
 		}
-		done[p] = true
-		ups = append(ups, Upgrade{c.dep, c.pkg, c.target})
+		for _, v := range c.closers {
+			shares := c.pkg.Shared() && slots[slotKey{c.pkg, v}]
+			if !shares && used >= in.Slots {
+				continue
+			}
+			if !shares {
+				used++
+				if c.pkg.Shared() {
+					slots[slotKey{c.pkg, v}] = true
+				}
+			}
+			done[p] = true
+			ups = append(ups, Upgrade{c.dep, c.pkg, v})
+			break
+		}
 	}
 	return ups
 }

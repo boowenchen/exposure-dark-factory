@@ -66,40 +66,66 @@ func band(severity int) int {
 	return 180
 }
 
-type choice struct {
-	up    Upgrade
-	value float64
+// option is one target version for one (deployment, package) pair and the expected loss it
+// avoids before the deployment's next chance (positive is good).
+type option struct {
+	v   Version
+	val float64
 }
 
-// Choose ranks each (deployment, package) on a windowed deployment by the expected loss its
-// best upgrade avoids before the deployment's next window, and fills the slots in that
-// order. Every pair with an open exposure that some release closes is a candidate, so a plan
-// that ends short of its slots has taken every such pair (rule 4).
-func Choose(in *Input, p Params) []Upgrade {
-	rel := sortedReleases(in)
-	byPkg := map[string][]*Advisory{}
+type pairState struct {
+	dep      string
+	pkg      Pkg
+	opts     []option // every newer target that closes an open exposure of the pair
+	best     int      // index of the highest val in opts (ties: newest)
+	assigned bool
+}
+
+func (p *pairState) valAt(v Version) (float64, bool) {
+	i := sort.Search(len(p.opts), func(i int) bool { return p.opts[i].v >= v })
+	if i < len(p.opts) && p.opts[i].v == v {
+		return p.opts[i].val, true
+	}
+	return 0, false
+}
+
+// group is one shared slot: a non-plain package moved to one version, on every member pair.
+type group struct {
+	key     slotKey
+	members []*pairState
+	value   float64 // the sum of the positive vals of unassigned members
+	chosen  bool
+}
+
+// pairs builds the candidate pairs: each (deployment, package) on a plannable deployment
+// with an open exposure that some newer target closes, valued as in stage 1 (v2).
+func pairs(in *Input, p Params) []*pairState {
+	tg := targets(in)
+	byPkg := map[Pkg][]*Advisory{}
 	for _, a := range in.Advisories {
-		byPkg[a.Package] = append(byPkg[a.Package], a)
+		byPkg[a.Pkg] = append(byPkg[a.Pkg], a)
 	}
 	for _, as := range byPkg {
 		sort.Slice(as, func(i, j int) bool { return as[i].ID < as[j].ID })
 	}
-	type pair struct{ dep, pkg string }
-	open := map[pair][]Exposure{}
+	type key struct {
+		dep string
+		pkg Pkg
+	}
+	open := map[key][]Exposure{}
 	for _, e := range in.Exposures {
 		d, a := in.Deployments[e.DeploymentID], in.Advisories[e.AdvisoryID]
-		if d == nil || a == nil || !d.Windows[in.Day%7] {
+		if d == nil || a == nil || !d.Plannable(in.Day) {
 			continue
 		}
-		if _, ok := d.Packages[a.Package]; !ok {
+		if _, ok := d.Packages[a.Pkg]; !ok {
 			continue
 		}
-		k := pair{e.DeploymentID, a.Package}
+		k := key{e.DeploymentID, a.Pkg}
 		open[k] = append(open[k], e)
 	}
-	var cands []choice
+	var out []*pairState
 	for k, es := range open {
-		// the same answer whatever order the service lists exposures in
 		sort.Slice(es, func(i, j int) bool { return es[i].AdvisoryID < es[j].AdvisoryID })
 		d := in.Deployments[k.dep]
 		running := d.Packages[k.pkg]
@@ -111,8 +137,8 @@ func Choose(in *Input, p Params) []Upgrade {
 		for _, e := range es {
 			openIDs[e.AdvisoryID] = true
 		}
-		best, bestVal, found := Version{}, math.Inf(-1), false
-		for _, v := range newer(rel[k.pkg], running) {
+		ps := &pairState{dep: k.dep, pkg: k.pkg, best: -1}
+		for _, v := range newer(tg[k.pkg], running) {
 			closes, val := false, 0.0
 			for _, e := range es {
 				a := in.Advisories[e.AdvisoryID]
@@ -129,29 +155,168 @@ func Choose(in *Input, p Params) []Upgrade {
 					val -= deferCost(d.Criticality, a, in.Day+band(a.Severity), in.Day, g, p)
 				}
 			}
-			if val >= bestVal { // versions ascend: ties go to the newest
-				best, bestVal, found = v, val, true
+			ps.opts = append(ps.opts, option{v, val})
+			if ps.best < 0 || val >= ps.opts[ps.best].val { // ties go to the newest
+				ps.best = len(ps.opts) - 1
 			}
 		}
-		if found {
-			cands = append(cands, choice{Upgrade{k.dep, k.pkg, best}, bestVal})
+		if len(ps.opts) > 0 {
+			out = append(out, ps)
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].value != cands[j].value {
-			return cands[i].value > cands[j].value
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].dep != out[j].dep {
+			return out[i].dep < out[j].dep
 		}
-		if cands[i].up.DeploymentID != cands[j].up.DeploymentID {
-			return cands[i].up.DeploymentID < cands[j].up.DeploymentID
-		}
-		return cands[i].up.Package < cands[j].up.Package
+		return out[i].pkg.Less(out[j].pkg)
 	})
-	ups := make([]Upgrade, 0, in.Slots)
-	for _, c := range cands {
-		if len(ups) >= in.Slots {
+	return out
+}
+
+// Choose fills the slots greedily by expected avoided loss per slot. A plain pair takes a
+// slot of its own; a shared slot (non-plain package, one version) is worth the sum over
+// every pair it would close something on. While a slot is free and some pair is still
+// closable, it keeps going, so a plan short of its slots has taken every closable pair
+// (rule 4).
+func Choose(in *Input, p Params) []Upgrade {
+	all := pairs(in, p)
+	groups := map[slotKey]*group{}
+	var glist []*group
+	byPair := map[*pairState][]*group{}
+	for _, ps := range all {
+		if !ps.pkg.Shared() {
+			continue
+		}
+		for _, o := range ps.opts {
+			k := slotKey{ps.pkg, o.v}
+			g := groups[k]
+			if g == nil {
+				g = &group{key: k}
+				groups[k] = g
+				glist = append(glist, g)
+			}
+			g.members = append(g.members, ps)
+			if o.val > 0 {
+				g.value += o.val
+			}
+			byPair[ps] = append(byPair[ps], g)
+		}
+	}
+	sort.Slice(glist, func(i, j int) bool {
+		if glist[i].key.pkg != glist[j].key.pkg {
+			return glist[i].key.pkg.Less(glist[j].key.pkg)
+		}
+		return glist[i].key.v < glist[j].key.v
+	})
+	var ups []Upgrade
+	used := 0
+	assign := func(ps *pairState, v Version) {
+		ps.assigned = true
+		ups = append(ups, Upgrade{ps.dep, ps.pkg, v})
+		for _, g := range byPair[ps] {
+			if val, _ := ps.valAt(g.key.v); val > 0 {
+				g.value -= val
+			}
+		}
+	}
+	// Phase 1: positive value per slot, best first.
+	for used < in.Slots {
+		var bestPair *pairState
+		var bestGroup *group
+		bestVal := 0.0
+		for _, ps := range all { // plain pairs, in (dep, pkg) order: first max wins ties
+			if !ps.pkg.Shared() && !ps.assigned && ps.opts[ps.best].val > bestVal {
+				bestPair, bestVal = ps, ps.opts[ps.best].val
+			}
+		}
+		for _, g := range glist {
+			if !g.chosen && g.value > bestVal+1e-9 {
+				bestPair, bestGroup, bestVal = nil, g, g.value
+			}
+		}
+		if bestPair == nil && bestGroup == nil {
 			break
 		}
-		ups = append(ups, c.up)
+		used++
+		if bestPair != nil {
+			assign(bestPair, bestPair.opts[bestPair.best].v)
+			continue
+		}
+		bestGroup.chosen = true
+		for _, ps := range bestGroup.members {
+			if val, _ := ps.valAt(bestGroup.key.v); !ps.assigned && val > 0 {
+				assign(ps, bestGroup.key.v)
+			}
+		}
+	}
+	// Phase 2 (rule 4): a slot is still free, so every remaining closable pair must be
+	// upgraded. Join an already chosen shared slot when one closes something (free), else
+	// take slots for the least harmful moves until every pair is covered or slots run out.
+	if used < in.Slots {
+		for _, ps := range all {
+			if ps.assigned || !ps.pkg.Shared() {
+				continue
+			}
+			var pick *option
+			for i := range ps.opts {
+				o := &ps.opts[i]
+				if groups[slotKey{ps.pkg, o.v}].chosen && (pick == nil || o.val >= pick.val) {
+					pick = o
+				}
+			}
+			if pick != nil {
+				assign(ps, pick.v)
+			}
+		}
+		for used < in.Slots {
+			var bestPair *pairState
+			var bestGroup *group
+			bestVal := 0.0
+			found := false
+			for _, ps := range all {
+				if !ps.pkg.Shared() && !ps.assigned && (!found || ps.opts[ps.best].val > bestVal) {
+					bestPair, bestVal, found = ps, ps.opts[ps.best].val, true
+				}
+			}
+			for _, g := range glist {
+				if g.chosen {
+					continue
+				}
+				sum, some := 0.0, false
+				for _, ps := range g.members {
+					if !ps.assigned {
+						val, _ := ps.valAt(g.key.v)
+						sum, some = sum+val, true
+					}
+				}
+				if some && (!found || sum > bestVal+1e-9) {
+					bestPair, bestGroup, bestVal, found = nil, g, sum, true
+				}
+			}
+			if !found {
+				break
+			}
+			used++
+			if bestPair != nil {
+				assign(bestPair, bestPair.opts[bestPair.best].v)
+				continue
+			}
+			bestGroup.chosen = true
+			for _, ps := range bestGroup.members {
+				if !ps.assigned {
+					assign(ps, bestGroup.key.v)
+				}
+			}
+		}
+	}
+	sort.Slice(ups, func(i, j int) bool {
+		if ups[i].DeploymentID != ups[j].DeploymentID {
+			return ups[i].DeploymentID < ups[j].DeploymentID
+		}
+		return ups[i].Pkg.Less(ups[j].Pkg)
+	})
+	if ups == nil {
+		ups = []Upgrade{}
 	}
 	return ups
 }
