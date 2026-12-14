@@ -1,10 +1,12 @@
-"""Bench: play seeded quarters of the stage-1 world against an in-process model of the service
-whose plans come from the Go policy (bench/plancli), and compare quarter loss (spec §11).
+"""Bench: play seeded stage-2 quarters against an in-process model of the service whose plans
+come from the Go policy (bench/plancli), and compare quarter loss (stage-1 spec §11).
 
 The world simulator is imported read-only from the released stage folder (EXPOSURE_RELEASED,
-default /srv/df/released/stage-1); nothing of it is copied here. The model service implements
-only what the world's quarter play needs: releases, advisories, exploit flags, scans, changes,
-tokens, plans and the exposure list. It is a measuring device, not the product.
+default /srv/df/released/stage-2); nothing of it is copied here. The model service implements
+only what quarter play needs: releases, yanks, advisories, exploit flags, scans, changes,
+tokens, freezes, plans and the exposure list. Versions are ordered with the world's own
+`order` (a measuring device, independent of the product's version package) and handed to the
+policy as per-package ranks, as the product does.
 
     python3 bench/sim.py --seeds 1-5 --policies "baseline;plan" [--size default|largest]
 """
@@ -19,8 +21,8 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.environ.get("EXPOSURE_RELEASED", "/srv/df/released/stage-1"))
-import world_1 as world  # noqa: E402  pylint: disable=wrong-import-position
+sys.path.insert(0, os.environ.get("EXPOSURE_RELEASED", "/srv/df/released/stage-2"))
+import world_2 as world  # noqa: E402  pylint: disable=wrong-import-position
 
 HERE = pathlib.Path(__file__).resolve().parent
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
@@ -50,6 +52,10 @@ class Planner:
         self.proc.wait()
 
 
+def key_of(row: dict) -> str:
+    return f"{row.get('ecosystem', 'plain')}/{row['package']}"
+
+
 class Model:  # pylint: disable=too-many-instance-attributes
     """What the world needs of a service, in process."""
 
@@ -58,13 +64,16 @@ class Model:  # pylint: disable=too-many-instance-attributes
         self.calls, self.slowest = 0, 0.0
         self.plan_micros: list[int] = []
         self.check_failures: list[str] = []
+        self.slot_use: list[tuple[int, int, int]] = []   # (slots, used, upgrades)
 
     def reset(self, body: dict) -> None:
         self.deps = {d["deployment_id"]: {"criticality": d["criticality"],
                                           "windows": list(d["windows"])}
                      for d in body["deployments"]}
-        self.running = {d: {} for d in self.deps}
-        self.releases: dict[str, set] = {}
+        self.running: dict[str, dict] = {d: {} for d in self.deps}   # key -> text
+        self.releases: dict[str, list] = {}          # key -> [text as released]
+        self.yanked: dict[str, set] = {}             # key -> {order tuple}
+        self.freezes: dict[str, list] = {}           # dep -> [(from, until)]
         self.advisories: dict[str, dict] = {}
         self.by_pkg: dict[str, list] = {}
         self.open: dict[tuple, dict] = {}
@@ -76,18 +85,19 @@ class Model:  # pylint: disable=too-many-instance-attributes
     # ---- exposures ----
     def refresh(self, dep: str, day: int) -> None:
         held = {}
-        for pkg, v in self.running[dep].items():
-            for aid in self.by_pkg.get(pkg, ()):
-                if world.inside(v, self.advisories[aid]["ranges"]):
-                    held[aid] = (pkg, v)
-        for key in [k for k in self.open if k[0] == dep and k[1] not in held]:
-            del self.open[key]
-        for aid, (pkg, v) in held.items():
+        for key, v in self.running[dep].items():
+            eco = key.split("/")[0]
+            for aid in self.by_pkg.get(key, ()):
+                if world.inside(eco, v, self.advisories[aid]["ranges"]):
+                    held[aid] = (key, v)
+        for k in [k for k in self.open if k[0] == dep and k[1] not in held]:
+            del self.open[k]
+        for aid, (key, v) in held.items():
             e = self.open.get((dep, aid))
             if e:
                 e["version"] = v
             else:
-                self.open[(dep, aid)] = {"package": pkg, "version": v, "opened_day": day,
+                self.open[(dep, aid)] = {"key": key, "version": v, "opened_day": day,
                                          "fix_by": fix_by(day, self.advisories[aid]["severity"])}
 
     # ---- HTTP surface used by world.World ----
@@ -97,21 +107,29 @@ class Model:  # pylint: disable=too-many-instance-attributes
         self.day = max(self.day, day)
         parts = path.strip("/").split("/")
         if parts == ["releases"]:
-            self.releases.setdefault(body["package"], set()).add(body["version"])
+            self.releases.setdefault(key_of(body), []).append(body["version"])
             return 201, {"release": body}
+        if parts == ["yanks"]:
+            k = key_of(body)
+            self.yanked.setdefault(k, set()).add(world.order(k.split("/")[0], body["version"]))
+            return 200, {"yank": body}
+        if parts == ["freezes"]:
+            self.freezes.setdefault(body["deployment_id"], []).append((body["from"], body["until"]))
+            return 201, {"freeze": body}
         if parts == ["advisories"]:
-            adv = {**body, "published_day": day, "exploited_day": None}
+            k = key_of(body)
+            adv = {**body, "key": k, "published_day": day, "exploited_day": None}
             self.advisories[body["advisory_id"]] = adv
-            self.by_pkg.setdefault(body["package"], []).append(body["advisory_id"])
+            self.by_pkg.setdefault(k, []).append(body["advisory_id"])
             for dep, pk in self.running.items():
-                if body["package"] in pk:
+                if k in pk:
                     self.refresh(dep, day)
             return 201, {"advisory": adv}
         if parts[0] == "advisories" and parts[2] == "exploited":
             self.advisories[parts[1]]["exploited_day"] = day
             return 200, {"advisory": self.advisories[parts[1]]}
         if parts[0] == "deployments" and parts[2] == "scans":
-            self.running[parts[1]] = {p["package"]: p["version"] for p in body["packages"]}
+            self.running[parts[1]] = {key_of(p): p["version"] for p in body["packages"]}
             self.refresh(parts[1], day)
             return 200, {"deployment": {}}
         if parts[0] == "deployments" and parts[2] == "changes":
@@ -126,15 +144,60 @@ class Model:  # pylint: disable=too-many-instance-attributes
                                   "upgrades": self.plan(day, body["slots"])}}
         raise AssertionError(path)
 
+    def ranks(self) -> dict:
+        """key -> {order tuple: rank} over every version the plan input names."""
+        texts: dict[str, set] = {}
+        for k, vs in self.releases.items():
+            texts.setdefault(k, set()).update(vs)
+        for a in self.advisories.values():
+            for r in a["ranges"]:
+                texts.setdefault(a["key"], set()).update(
+                    x for x in (r["introduced"], r["fixed"]) if x is not None)
+        for pk in self.running.values():
+            for k, v in pk.items():
+                texts.setdefault(k, set()).add(v)
+        out = {}
+        for k, vs in texts.items():
+            eco = k.split("/")[0]
+            orders = sorted({world.order(eco, v) for v in vs})
+            out[k] = {o: i for i, o in enumerate(orders)}
+        return out
+
     def plan(self, day: int, slots: int) -> list:
+        ranks = self.ranks()
+
+        def rank(k, text):
+            return None if text is None else ranks[k][world.order(k.split("/")[0], text)]
+
+        def named(k):
+            eco, name = k.split("/")
+            return {"ecosystem": eco, "package": name}
+
+        released = {}   # (key, rank) -> text as released (first release of that version)
+        rel_rows = []
+        for k, vs in self.releases.items():
+            eco = k.split("/")[0]
+            for v in vs:
+                r = rank(k, v)
+                if (k, r) in released:
+                    continue
+                released[(k, r)] = v
+                rel_rows.append({**named(k), "rank": r,
+                                 "yanked": world.order(eco, v) in self.yanked.get(k, ())})
         request = {
             "policy": self.policy, "day": day, "slots": slots, **self.extra,
             "deployments": [{"id": d, "criticality": r["criticality"], "windows": r["windows"],
-                             "packages": self.running[d]} for d, r in self.deps.items()],
-            "advisories": [{k: a[k] for k in ("advisory_id", "package", "ranges", "severity",
-                                              "likelihood", "published_day", "exploited_day")}
+                             "frozen": any(f <= day <= u for f, u in self.freezes.get(d, ())),
+                             "packages": [{**named(k), "rank": rank(k, v)}
+                                          for k, v in self.running[d].items()]}
+                            for d, r in self.deps.items()],
+            "advisories": [{"advisory_id": a["advisory_id"], **named(a["key"]),
+                            "ranges": [[rank(a["key"], x["introduced"]), rank(a["key"], x["fixed"])]
+                                       for x in a["ranges"]],
+                            **{f: a[f] for f in ("severity", "likelihood", "published_day",
+                                                 "exploited_day")}}
                            for a in self.advisories.values()],
-            "releases": {p: sorted(vs) for p, vs in self.releases.items()},
+            "releases": rel_rows,
             "exposures": [{"deployment_id": d, "advisory_id": a, "opened_day": e["opened_day"],
                            "fix_by": e["fix_by"]} for (d, a), e in self.open.items()],
         }
@@ -142,16 +205,25 @@ class Model:  # pylint: disable=too-many-instance-attributes
         if answer.get("error"):
             raise RuntimeError(answer["error"])
         self.plan_micros.append(answer["micros"])
+        self.slot_use.append((slots, answer["slots_used"], len(answer["upgrades"])))
         if answer["check"]:
             self.check_failures.append(f"day {day}: {answer['check']}")
-        return answer["upgrades"]
+        return [{"deployment_id": u["deployment_id"], "ecosystem": u["ecosystem"],
+                 "package": u["package"],
+                 "version": released[(f"{u['ecosystem']}/{u['package']}", u["rank"])]}
+                for u in answer["upgrades"]]
 
     def get(self, path: str, token: str, **params):  # pylint: disable=unused-argument
         self.calls += 1
         assert path == "/exposures", path
-        rows = [{"deployment_id": d, "advisory_id": a, **e,
-                 "exploited": self.advisories[a]["exploited_day"] is not None,
-                 "overdue": self.day > e["fix_by"]} for (d, a), e in sorted(self.open.items())]
+        rows = []
+        for (d, a), e in sorted(self.open.items()):
+            eco, name = e["key"].split("/")
+            rows.append({"deployment_id": d, "advisory_id": a, "ecosystem": eco, "package": name,
+                         "version": e["version"], "opened_day": e["opened_day"],
+                         "fix_by": e["fix_by"],
+                         "exploited": self.advisories[a]["exploited_day"] is not None,
+                         "overdue": self.day > e["fix_by"]})
         return {"exposures": rows, "has_more": False}
 
 
@@ -166,7 +238,8 @@ def seeds(text: str) -> list[int]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seeds", default="1-3")
-    parser.add_argument("--policies", default="baseline;plan", help="; separated; name or name:{json params}")
+    parser.add_argument("--policies", default="baseline;plan",
+                        help="; separated; name or name:{json params}")
     parser.add_argument("--size", default="default", choices=("default", "largest"))
     parser.add_argument("--extra", default="{}", help="JSON params for the plan policy")
     args = parser.parse_args()
@@ -188,10 +261,13 @@ def main() -> None:
             except world.WorldError as error:
                 loss = None
                 model.check_failures.append(f"WORLD: {error}"[:300])
+            full = sum(1 for s, u, _ in model.slot_use if s and u >= s)
             row[policy] = {"loss": loss, "seconds": round(time.monotonic() - started, 1),
                            "plan_ms_p50": statistics.median(model.plan_micros) / 1000
                            if model.plan_micros else None,
                            "plan_ms_max": max(model.plan_micros, default=0) / 1000,
+                           "full_days": f"{full}/{len(model.slot_use)}",
+                           "upgrades": sum(n for _, _, n in model.slot_use),
                            "invalid": model.check_failures[:3]}
         results.append(row)
         print(json.dumps(row), flush=True)
