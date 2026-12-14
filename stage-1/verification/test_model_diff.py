@@ -36,6 +36,13 @@ def rand_ranges(rng):
     return out
 
 
+def norm(j):
+    """windows are a set: order is not specified"""
+    j = {"deployment": dict(j["deployment"])}
+    j["deployment"]["windows"] = sorted(j["deployment"]["windows"])
+    return j
+
+
 def sameresp(r, exp):
     st, err = exp
     assert r.status_code == st and (err is None or code(r) == err), (r.status_code, r.text[:200], exp)
@@ -91,8 +98,7 @@ def test_random_world_matches_model(seed):
                 fields["windows"] = rng.sample(range(7), rng.randint(1, 7))
             r = w.change(dep, day, **fields)
             sameresp(r, m.change(dep, day, **fields))
-            assert r.json()["deployment"] == {**m.deployment(dep), "windows": r.json()["deployment"]["windows"]}
-            assert sorted(r.json()["deployment"]["windows"]) == m.deployment(dep)["windows"]
+            assert norm(r.json()) == {"deployment": m.deployment(dep)}
         # scans: some deployments report random (released) packages, sometimes an unreleased one
         for dep in rng.sample(sorted(m.deps), rng.randint(0, 4)):
             pool = [(p, v) for p, vs in m.releases.items() for v in vs]
@@ -108,9 +114,9 @@ def test_random_world_matches_model(seed):
             exp = m.scan(dep, pk, day)
             sameresp(r, exp)
             if exp[0] == 200:
-                assert r.json() == {"deployment": m.deployment(dep)}, ctx
+                assert norm(r.json()) == {"deployment": m.deployment(dep)}, ctx
             else:
-                assert w.ops.get(f"/deployments/{dep}").json() == {"deployment": before}
+                assert norm(w.ops.get(f"/deployments/{dep}").json()) == {"deployment": before}
         compare(w, m, rng, ctx)
         # a plan most days
         if rng.random() < 0.7:
@@ -219,7 +225,7 @@ def test_exposure_ordering_is_string_order_and_pagination_edges():
     assert [(e["deployment_id"], e["advisory_id"]) for e in r["exposures"]] == want[11:]
     r = w.exposures(after="d1/zzzz", limit=500).json()
     assert [(e["deployment_id"], e["advisory_id"]) for e in r["exposures"]] == [x for x in want if x > ("d1", "zzzz")]
-    assert w.exposures(after="~/a", limit=500).json() == {"exposures": [], "has_more": False}
+    assert w.exposures(after="zzz/a", limit=500).json() == {"exposures": [], "has_more": False}
     for bad in ({"limit": 0}, {"limit": 501}, {"limit": -1}, {"limit": "x"}, {"limit": ""}, {"limit": 1.5},
                 {"after": "d1"}, {"after": "d1/"}, {"after": "/A"}, {"after": "d1/A/B"}, {"after": ""},
                 {"after": "bad id/A"}, {"after": "d1/" + "a" * 65}):

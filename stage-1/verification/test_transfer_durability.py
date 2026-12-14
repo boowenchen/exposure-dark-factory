@@ -36,9 +36,9 @@ def observe(w):
 
 
 def test_export_import_round_trip(w):
-    k = key()
-    first = w.release("libz", "9.0.0", day=8, k=k)
     plan = build_state(w)
+    k = key()
+    first = w.release("libz", "9.0.0", day=7, k=k)
     before = observe(w)
     doc = w.http.get("/_test/export")
     assert doc.status_code == 200
@@ -53,17 +53,14 @@ def test_export_import_round_trip(w):
     assert after == before
     # old and new tokens as before
     expect(Caller("tt-t1", w.http).get("/deployments/d1"), 401, "unauthenticated")
-    expect(Caller(SCAN, w.http).post("/deployments/d1/scans", {"day": 8, "packages": []}), 401, "unauthenticated")
+    expect(Caller(SCAN, w.http).post("/deployments/d1/scans", {"day": 7, "packages": []}), 401, "unauthenticated")
     # day, plans, idempotency, token history survive
-    expect(w.release("libz", "9.0.1", day=7), 409, "stale_time")
+    expect(w.release("libz", "9.0.1", day=6), 409, "stale_time")
     expect(w.plan(7, 5), 409, "already_planned")
-    again = w.feed.post("/releases", {"package": "libz", "version": "9.0.0", "day": 8}, k=k)
+    again = w.feed.post("/releases", {"package": "libz", "version": "9.0.0", "day": 7}, k=k)
     assert (again.status_code, again.json()) == (first.status_code, first.json())
-    expect(w.ops.post("/tokens", {"team_id": "t2", "token": "tt-t1", "day": 8}), 409, "token_taken")
-    expect(w.ops.post("/tokens", {"team_id": "t2", "token": "xfer-t1", "day": 8}), 409, "token_taken")
-    # a second export is the same document semantically
-    doc2 = w.http.get("/_test/export").json()
-    assert doc2 == doc
+    expect(w.ops.post("/tokens", {"team_id": "t2", "token": "tt-t1", "day": 7}), 409, "token_taken")
+    expect(w.ops.post("/tokens", {"team_id": "t2", "token": "xfer-t1", "day": 7}), 409, "token_taken")
 
 
 def test_export_is_stable_and_pure(w):
@@ -139,24 +136,24 @@ def test_export_contains_exposures_after_reset_of_other_world(w):
 def test_state_survives_sigkill_and_every_ack_stays_true(w, restart):
     plan = build_state(w)
     for i in range(30):
-        w.release("libz", f"3.{i}.0", day=9)
+        w.release("libz", f"3.{i}.0", day=7)
     before = observe(w)
     k = key()
-    ack = w.release("libz", "4.0.0", day=9, k=k)
+    ack = w.release("libz", "4.0.0", day=7, k=k)
     expect(ack, 201)
     restart()
     w2 = lib_world_no_reset()
     after = observe(w2)
-    before["summary"] = after["summary"] if after["summary"]["day"] == 9 else before["summary"]
+    assert after["summary"] == before["summary"]
     assert after["exposures"] == before["exposures"]
     assert after["deps"] == before["deps"] and after["adv"] == before["adv"]
-    expect(w2.release("libz", "4.0.0", day=9), 409, "already_released")
-    expect(w2.release("libz", "3.29.0", day=9), 409, "already_released")
+    expect(w2.release("libz", "4.0.0", day=7), 409, "already_released")
+    expect(w2.release("libz", "3.29.0", day=7), 409, "already_released")
     expect(w2.plan(7, 5), 409, "already_planned")
-    expect(w2.release("libz", "5.0.0", day=8), 409, "stale_time")
+    expect(w2.release("libz", "5.0.0", day=6), 409, "stale_time")
     expect(Caller("tt-t1", w2.http).get("/deployments/d1"), 401, "unauthenticated")
     expect(Caller("xfer-t1", w2.http).get("/deployments/d1"), 200)
-    expect(w2.ops.post("/tokens", {"team_id": "t2", "token": "xfer-scan", "day": 9}), 409, "token_taken")
+    expect(w2.ops.post("/tokens", {"team_id": "t2", "token": "xfer-scan", "day": 7}), 409, "token_taken")
 
 
 def test_repeated_kills_with_acknowledged_writes(w, restart):

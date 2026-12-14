@@ -102,8 +102,10 @@ def test_advisory_ranges_cardinality_and_shape(w):
                 {"introduced": 1, "fixed": None}, {"introduced": "2.0.0", "fixed": "1.0.0"},
                 {"introduced": "1.0.0", "fixed": "1.0.0"}, {"introduced": "1.10.0", "fixed": "1.9.0"}):
         expect(w.advise("B", ranges=[bad]), 422, "validation_failed")
-    for notlist in (None, {}, "x", 1, {"introduced": None, "fixed": None}):
+    for notlist in ({}, "x", 1, {"introduced": None, "fixed": None}):
         expect(w.advise("B", ranges=notlist), 422, "validation_failed")
+    expect(w.feed.post("/advisories", {"advisory_id": "B", "package": "libz", "ranges": None, "severity": 1,
+                                       "likelihood": 1, "day": 0}), 422, "validation_failed")
     expect(w.advise("B", ranges=[one, None]), 422, "validation_failed")
     expect(w.advise("B", ranges=["1.0.0"]), 422, "validation_failed")
     # introduced < fixed numerically, not lexically

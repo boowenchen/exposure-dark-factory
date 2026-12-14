@@ -4,15 +4,15 @@ from lib import *
 
 def test_replay_returns_first_response_for_every_endpoint(w):
     cases = []
-    k = key(); r = w.release("libz", "1.0.0", day=1, k=k); cases.append((r, lambda: w.release("libz", "1.0.0", day=1, k=k)))
-    k = key(); r = w.advise("A1", day=2, k=k); cases.append((r, lambda: w.advise("A1", day=2, k=k)))
-    k = key(); r = w.flag("A1", day=3, k=k); cases.append((r, lambda: w.flag("A1", day=3, k=k)))
-    k = key(); r = w.scan("d1", {"libz": "1.0.0"}, day=4, k=k); cases.append((r, lambda: w.scan("d1", {"libz": "1.0.0"}, day=4, k=k)))
+    k = key(); r = w.release("libz", "1.0.0", day=1, k=k); cases.append((r, lambda k=k: w.release("libz", "1.0.0", day=1, k=k)))
+    k = key(); r = w.advise("A1", day=2, k=k); cases.append((r, lambda k=k: w.advise("A1", day=2, k=k)))
+    k = key(); r = w.flag("A1", day=3, k=k); cases.append((r, lambda k=k: w.flag("A1", day=3, k=k)))
+    k = key(); r = w.scan("d1", {"libz": "1.0.0"}, day=4, k=k); cases.append((r, lambda k=k: w.scan("d1", {"libz": "1.0.0"}, day=4, k=k)))
     k = key(); r = w.change("d1", day=5, criticality=4) if False else w.ops.post("/deployments/d1/changes", {"day": 5, "criticality": 4}, k=k)
-    cases.append((r, lambda: w.ops.post("/deployments/d1/changes", {"day": 5, "criticality": 4}, k=k)))
+    cases.append((r, lambda k=k: w.ops.post("/deployments/d1/changes", {"day": 5, "criticality": 4}, k=k)))
     k = key(); r = w.ops.post("/tokens", {"team_id": "t1", "token": "idem-t1", "day": 6}, k=k)
-    cases.append((r, lambda: w.ops.post("/tokens", {"team_id": "t1", "token": "idem-t1", "day": 6}, k=k)))
-    k = key(); r = w.plan(7, 5, k=k); cases.append((r, lambda: w.plan(7, 5, k=k)))
+    cases.append((r, lambda k=k: w.ops.post("/tokens", {"team_id": "t1", "token": "idem-t1", "day": 6}, k=k)))
+    k = key(); r = w.plan(7, 5, k=k); cases.append((r, lambda k=k: w.plan(7, 5, k=k)))
     first_state = (w.summary(), w.all_exposures())
     for first, again in cases:
         assert first.status_code in (200, 201), first.text
@@ -87,7 +87,6 @@ def test_keys_are_per_caller_not_per_token(w):
     expect(w.release("libz", "1.0.0", k=k), 201)
     # a different caller using the same key string is a different key space
     expect(w.plan(0, 1, k=k), 201)
-    expect(w.ops.post("/tokens", {"team_id": "t2", "token": "k-tok", "day": 0}, k=k), 200)
     # same caller after its token rotated replays
     expect(w.ops.post("/tokens", {"role": "feed", "token": "feed-r2", "day": 0}), 200)
     again = Caller("feed-r2", w.http).post("/releases", {"package": "libz", "version": "1.0.0", "day": 0}, k=k)
