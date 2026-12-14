@@ -49,5 +49,18 @@ Local binary built from 1486df1 (`go build`), fresh `DATA_DIR`, `bench/e2e.py` +
 | 101 | default | 33,592,859 | 60,511,049 | 0.555 | pass | 0.184 s | 5,092 |
 | 102 | default | 38,920,958 | 78,840,320 | 0.494 | pass | 0.179 s | 5,113 |
 
-Identical losses to 92d19c4 + 7f51e8f and to the bench model. Largest size (seed 201) on 1486df1:
-pending, scheduled after the Verifier's heavy gates.
+Identical losses to 92d19c4 + 7f51e8f and to the bench model. The largest-size run on 1486df1 was
+stopped by Coordinator ruling (DEFECT 5, superseded by 960b554).
+
+## Final product code 960b554 (carried unchanged by 00427ae, which only changes Dockerfile, .dockerignore, RUN.md and a context script)
+
+Local binary built from 960b554, fresh `DATA_DIR` per run, `bench/e2e.py` + `world_1.audit`. The
+two runs below were played concurrently against two separate instances (extra host load).
+
+| Seed | Size | Product loss | §14 baseline loss | Ratio | Audit | Slowest request | Calls | Wall time |
+|---|---|---|---|---|---|---|---|---|
+| 101 | default | 33,592,859 | 60,511,049 | 0.555 | pass | 0.124 s | 5,092 | 37 s |
+| 102 | default | 38,920,958 | 78,840,320 | 0.494 | pass | 0.137 s | 5,113 | 39 s |
+| 201 | largest (300 dep, 180 d, 600 adv) | 91,098,658 | 238,200,784 | 0.382 | pass | 0.171 s | 10,451 | 90 s |
+
+All three losses equal the bench model's `plan` losses exactly; no rule-3/4 violation on any day.
