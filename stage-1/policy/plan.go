@@ -99,6 +99,8 @@ func Choose(in *Input, p Params) []Upgrade {
 	}
 	var cands []choice
 	for k, es := range open {
+		// the same answer whatever order the service lists exposures in
+		sort.Slice(es, func(i, j int) bool { return es[i].AdvisoryID < es[j].AdvisoryID })
 		d := in.Deployments[k.dep]
 		running := d.Packages[k.pkg]
 		g := gap(d, in.Day)

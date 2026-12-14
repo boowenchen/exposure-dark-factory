@@ -27,3 +27,15 @@ Sweep on dev seeds 1-3, loss relative to v1 (MinGap 1): MinGap 2: 0.864, 3: 0.82
 | v1 | 101-105 (held-out) | default | mean 0.620 (0.576-0.673) | 0 | — |
 | v2 | 101-105 (held-out) | default | mean 0.513 (0.479-0.555) | 0 | — |
 | v2 | 201 (held-out) | largest | 0.382 (91,098,658 vs 238,200,784) | 0 | 1.3 ms / 5.2 ms |
+
+## End-to-end against the product binary (92d19c4 + policy determinism fix)
+
+`bench/e2e.py` plays the world against the real service (binary run locally with `PORT` and a
+scratch `DATA_DIR`; no docker access in this environment) and runs `world_1.audit` at the end.
+
+| Seed | Size | Product loss | Model `plan` loss | §14 baseline loss (model) | Ratio | Audit | Slowest request | Calls |
+|---|---|---|---|---|---|---|---|---|
+| 101 | default | 33,592,859 | 33,592,859 | 60,511,049 | 0.555 | pass | 0.170 s | 5,092 |
+| 102 | default | 38,920,958 | 38,920,958 | 78,840,320 | 0.494 | pass | 0.174 s | 5,113 |
+
+The product's loss equals the bench model's exactly, so the model numbers above carry over.
