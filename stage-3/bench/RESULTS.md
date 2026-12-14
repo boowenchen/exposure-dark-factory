@@ -77,3 +77,16 @@ Baseline 216,365,506), 0 budget-hit days, 0 invalid, Plan max 11 ms, Baseline ma
 | Seed | Profile | Size | Baseline loss | Plan loss | Ratio | Invalid (world / Check) | Plan ms p50 / max | Baseline ms max | Check ms max | Limit-hit days |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 201 (held-out) | staggered | largest (world_3.largest) | 1,427,440,883 | 447,062,580 | 0.313 | 0 / 0 | 7.3 / 17.0 | 32.8 | 2.5 | 0 / 0 |
+
+## End to end against 4e50e32 (product with history fixes + policy 366df6e)
+
+Same setup as the a668d90 run above (local binary, `taskset -c 0,1`, fresh `DATA_DIR`,
+sequential requests, `world_3.audit` with reads of the past at the end).
+
+| Seed | Profile | Product loss | Ratio to Baseline | Audit | Slowest request (endpoint) | Calls | Wall time |
+|---|---|---|---|---|---|---|---|
+| 101 | standard | 90,835,182 | 0.420 | pass | 0.168 s (POST /releases); POST /plans 0.154 s | 9,945 | 55 s |
+| 101 | staggered | 127,118,663 | 0.422 | pass | 0.196 s (POST /scans); POST /plans 0.032 s | 10,149 | 59 s |
+
+Losses equal the bench model's exactly. The reads of the past no longer appear among the
+slowest endpoints (0.906 s for GET /exposures?as_of on a668d90).
