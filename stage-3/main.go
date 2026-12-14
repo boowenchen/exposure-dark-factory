@@ -1925,6 +1925,10 @@ func (a *app) plan(w http.ResponseWriter, b []byte) {
 
 func (a *app) policyInput(day, slots int) (*policy.Input, map[policy.Pkg]map[policy.Version]string) {
 	in := &policy.Input{Day: day, Slots: slots, Deployments: map[string]*policy.Deployment{}, Advisories: map[string]*policy.Advisory{}, Releases: map[policy.Pkg][]policy.Release{}}
+	recordByRelease := make(map[string]releaseRecord, len(a.s.ReleaseRecords))
+	for _, record := range a.s.ReleaseRecords {
+		recordByRelease[record.PackageKey+"\x00"+record.Version] = record
+	}
 	allTexts := map[policy.Pkg]map[string]bool{}
 	add := func(pkg policy.Pkg, s string) {
 		if s == "" {
@@ -2056,10 +2060,7 @@ func (a *app) policyInput(day, slots int) (*policy.Input, map[policy.Pkg]map[pol
 		for text := range vs {
 			rank := ranks[pkg][text]
 			release := policy.Release{Version: rank, Yanked: a.s.Yanks[yankedKey(key, text)]}
-			for _, record := range a.s.ReleaseRecords {
-				if record.PackageKey != key || record.Version != text {
-					continue
-				}
+			if record, ok := recordByRelease[key+"\x00"+text]; ok {
 				for _, req := range record.Requires {
 					rp := policy.Pkg{Ecosystem: eco, Name: req.Package}
 					pr := policy.Range{}
@@ -2073,7 +2074,6 @@ func (a *app) policyInput(day, slots int) (*policy.Input, map[policy.Pkg]map[pol
 					}
 					release.Requires = append(release.Requires, policy.Requirement{Pkg: rp, Range: pr})
 				}
-				break
 			}
 			in.Releases[pkg] = append(in.Releases[pkg], release)
 			textByRank[pkg][rank] = text // a plan must echo the released text
@@ -2119,7 +2119,6 @@ func (a *app) viaMapFor(packages map[string]string, requirementsByPackage map[st
 					incoming[target]++
 				}
 			}
-			break
 		}
 	}
 	var roots []string
