@@ -90,3 +90,10 @@ sequential requests, `world_3.audit` with reads of the past at the end).
 
 Losses equal the bench model's exactly. The reads of the past no longer appear among the
 slowest endpoints (0.906 s for GET /exposures?as_of on a668d90).
+
+| Seed | Profile | Size | Product loss | Ratio to Baseline (sim) | Audit | Slowest request (endpoint) | Calls | Wall time |
+|---|---|---|---|---|---|---|---|---|
+| 201 | staggered | largest | 447,062,580 | 0.313 | pass | 0.458 s (POST /scans); POST /plans 0.382 s | 24,311 | 164 s |
+
+The largest quarter's product loss equals the in-process model's exactly. Every request
+stays under 0.5 s on 2 pinned CPUs.
