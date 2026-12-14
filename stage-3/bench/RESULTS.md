@@ -71,3 +71,9 @@ infeasible, and proving it costs nodes); every plan still passes `Check` (rule 3
 rule 4 holds or is ErrUndecided; slots are full here, so rule 4 is not in play). On world_3
 the limits never bind: seed 101 standard gives the same losses as before (Plan 90,835,182,
 Baseline 216,365,506), 0 budget-hit days, 0 invalid, Plan max 11 ms, Baseline max 32 ms.
+
+## Largest size (policy 366df6e)
+
+| Seed | Profile | Size | Baseline loss | Plan loss | Ratio | Invalid (world / Check) | Plan ms p50 / max | Baseline ms max | Check ms max | Limit-hit days |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 201 (held-out) | staggered | largest (world_3.largest) | 1,427,440,883 | 447,062,580 | 0.313 | 0 / 0 | 7.3 / 17.0 | 32.8 | 2.5 | 0 / 0 |
