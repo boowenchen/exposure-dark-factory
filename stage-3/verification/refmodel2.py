@@ -134,7 +134,7 @@ class Model:
         for (dep, aid) in sorted(self.expo):
             e, a = self.expo[(dep, aid)], self.advs[aid]
             out.append({"deployment_id": dep, "advisory_id": aid, "ecosystem": a["ecosystem"], "package": a["package"],
-                        "version": e["version"], "opened_day": e["opened_day"], "fix_by": e["fix_by"],
+                        "version": e["version"], "via": [a["package"]], "opened_day": e["opened_day"], "fix_by": e["fix_by"],
                         "exploited": a["exploited_day"] is not None, "overdue": self.highest > e["fix_by"]})
         return out
 
@@ -184,7 +184,7 @@ class Model:
                 seen.append((u["ecosystem"], u["package"], u["version"]))
         return n + len(seen)
 
-    def check_plan(self, day, slots, ups):
+    def check_plan(self, day, slots, ups, rule4=True):
         bad, taken = [], set()
         for u in ups:
             dep, eco, pkg, ver = u["deployment_id"], u.get("ecosystem"), u["package"], u["version"]
@@ -221,7 +221,7 @@ class Model:
         used = self.slot_ids(ups)
         if used > slots:
             return [f"{used} slots > {slots}"]
-        if used < slots:
+        if rule4 and used < slots:
             for dep, d in self.deps.items():
                 if day % 7 not in d["windows"] or self.frozen(dep, day):
                     continue
