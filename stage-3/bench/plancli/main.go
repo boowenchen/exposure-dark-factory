@@ -80,6 +80,7 @@ type answer struct {
 	Slots    int       `json:"slots_used"`
 	Check    *string   `json:"check"`
 	Micros   int64     `json:"micros"`
+	CheckUs  int64     `json:"check_micros"`
 	Error    string    `json:"error,omitempty"`
 }
 
@@ -158,7 +159,10 @@ func main() {
 				ups = policy.Choose(in, p)
 			}
 			a.Micros = time.Since(start).Microseconds()
-			if err := policy.Check(in, ups); err != nil {
+			start = time.Now()
+			err := policy.Check(in, ups)
+			a.CheckUs = time.Since(start).Microseconds()
+			if err != nil {
 				s := err.Error()
 				a.Check = &s
 			}
