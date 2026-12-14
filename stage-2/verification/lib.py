@@ -1,4 +1,4 @@
-"""Shared helpers for the independent Exposure stage-1 black-box suite.
+"""Shared helpers for the independent Exposure stage-2 black-box suite.
 
 Target: EXPOSURE_URL (default http://127.0.0.1:8080).  Nothing here imports product code.
 Tokens are synthetic and at most 16 characters.
@@ -13,6 +13,7 @@ import httpx
 BASE = os.environ.get("EXPOSURE_URL", "http://127.0.0.1:8080").rstrip("/")
 FEED, SCAN, OPS = "feed-tok", "scan-tok", "ops-tok"
 TEAM_TOK = {"t1": "tt-t1", "t2": "tt-t2", "t3": "tt-t3"}
+ECOS = ("plain", "wren", "heron", "crane")
 
 
 def key() -> str:
@@ -24,8 +25,7 @@ class Caller:
         self.bearer = token
         self.http = http or httpx.Client(base_url=BASE, timeout=5.0)
 
-    def req(self, method, path, body=None, k=..., raw=None, headers=None, params=None,
-            as_=...):
+    def req(self, method, path, body=None, k=..., raw=None, headers=None, params=None, as_=...):
         h = dict(headers or {})
         tok = self.bearer if as_ is ... else as_
         if tok is not None:
@@ -61,6 +61,11 @@ def default_reset(deps=None, teams=("t1", "t2")):
             "deployments": deps, "feed_token": FEED, "scanner_token": SCAN, "ops_token": OPS}
 
 
+def eco_kw(eco):
+    """body fragment: omit the field for None"""
+    return {} if eco is None else {"ecosystem": eco}
+
+
 class World:
     """A reset service with a client per role."""
 
@@ -78,21 +83,35 @@ class World:
         r = self.http.post("/_test/reset", json=body)
         assert r.status_code == 204, (r.status_code, r.text[:300])
 
-    # conveniences returning responses
-    def release(self, pkg, ver, day=0, **kw):
-        return self.feed.post("/releases", {"package": pkg, "version": ver, "day": day}, **kw)
+    def release(self, pkg, ver, day=0, eco=None, **kw):
+        return self.feed.post("/releases", {"package": pkg, "version": ver, "day": day, **eco_kw(eco)}, **kw)
 
-    def advise(self, aid, pkg="libz", ranges=None, sev=50, lik=100, day=0, **kw):
+    def advise(self, aid, pkg="libz", ranges=None, sev=50, lik=100, day=0, eco=None, **kw):
         ranges = ranges if ranges is not None else [{"introduced": "1.0.0", "fixed": "1.2.0"}]
         return self.feed.post("/advisories", {"advisory_id": aid, "package": pkg, "ranges": ranges,
-                                              "severity": sev, "likelihood": lik, "day": day}, **kw)
+                                              "severity": sev, "likelihood": lik, "day": day,
+                                              **eco_kw(eco)}, **kw)
 
     def flag(self, aid, day=0, **kw):
         return self.feed.post(f"/advisories/{aid}/exploited", {"day": day}, **kw)
 
+    def yank(self, pkg, ver, day=0, eco=None, **kw):
+        return self.feed.post("/yanks", {"package": pkg, "version": ver, "day": day, **eco_kw(eco)}, **kw)
+
+    def freeze(self, dep, frm, until, day=0, caller=None, **kw):
+        return (caller or self.ops).post("/freezes", {"deployment_id": dep, "from": frm, "until": until,
+                                                      "day": day}, **kw)
+
     def scan(self, dep, pkgs, day=0, **kw):
+        """pkgs: list of dicts, or dict {pkg: ver} (plain), or dict {(eco,pkg): ver}"""
         if isinstance(pkgs, dict):
-            pkgs = [{"package": p, "version": v} for p, v in pkgs.items()]
+            out = []
+            for p, v in pkgs.items():
+                if isinstance(p, tuple):
+                    out.append({"ecosystem": p[0], "package": p[1], "version": v})
+                else:
+                    out.append({"package": p, "version": v})
+            pkgs = out
         return self.scanner.post(f"/deployments/{dep}/scans", {"day": day, "packages": pkgs}, **kw)
 
     def plan(self, day=0, slots=1, **kw):
@@ -125,6 +144,11 @@ class World:
         r = self.ops.get("/summary")
         assert r.status_code == 200, r.text
         return r.json()
+
+    def deployment(self, dep):
+        r = self.ops.get(f"/deployments/{dep}")
+        assert r.status_code == 200, r.text
+        return r.json()["deployment"]
 
 
 def code(r):

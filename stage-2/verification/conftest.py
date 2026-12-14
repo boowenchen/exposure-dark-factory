@@ -10,6 +10,12 @@ import pytest
 
 import lib
 
+_ORACLE_ONLY = {"test_oracle.py"}
+
+
+def pytest_collection_modifyitems(config, items):
+    pass
+
 
 @pytest.fixture
 def w():
@@ -18,8 +24,7 @@ def w():
 
 @pytest.fixture
 def restart():
-    """Hard-kill and restart the service via EXPOSURE_RESTART_CMD (a shell command that does
-    kill -9 / docker kill -s KILL + start and returns)."""
+    """Hard-kill and restart the service via EXPOSURE_RESTART_CMD."""
     cmd = os.environ.get("EXPOSURE_RESTART_CMD")
     if not cmd:
         pytest.skip("EXPOSURE_RESTART_CMD not set")
