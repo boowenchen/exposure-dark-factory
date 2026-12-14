@@ -34,6 +34,56 @@ func TestViaRootlessCycleSerializesEmptyArrays(t *testing.T) {
 	}
 }
 
+func TestSummaryTimelineMatchesReferenceAcrossHistory(t *testing.T) {
+	criticality := func(v int) *int { return &v }
+	closedAt := 6
+	exploitAt := 4
+	a := &app{s: emptyState()}
+	a.s.Highest = 8
+	a.s.Deployments["d1"] = &deployment{ID: "d1", Criticality: 4}
+	a.s.Deployments["d2"] = &deployment{ID: "d2", Criticality: 1}
+	a.s.InitialDeployments["d1"] = deploymentSnapshot{Criticality: 2}
+	a.s.InitialDeployments["d2"] = deploymentSnapshot{Criticality: 4}
+	a.s.Advisories["A1"] = &advisory{ID: "A1", Severity: 75, Exploited: &exploitAt}
+	a.s.Advisories["A2"] = &advisory{ID: "A2", Severity: 90}
+	a.s.ExposureHistory = []exposure{
+		{DeploymentID: "d1", AdvisoryID: "A1", OpenedDay: 1, FixBy: 2, ClosedDay: &closedAt},
+		{DeploymentID: "d2", AdvisoryID: "A2", OpenedDay: 2, FixBy: 9},
+	}
+	a.s.Changes = []changeRecord{
+		{DeploymentID: "d1", Day: 3, Criticality: criticality(3)},
+		{DeploymentID: "d1", Day: 3, Criticality: criticality(4)},
+		{DeploymentID: "d2", Day: 4, Criticality: criticality(1)},
+	}
+
+	for day := 0; day <= a.s.Highest; day++ {
+		views := a.deploymentViewsAt(day)
+		want := summaryTotals{}
+		for _, e := range a.exposuresAt(day) {
+			adv := a.s.Advisories[e.AdvisoryID]
+			dep := views[e.DeploymentID]
+			if day > e.FixBy {
+				want.Overdue++
+			}
+			if adv.Exploited != nil && *adv.Exploited <= day {
+				want.Exploited++
+			}
+			weight := dep.Criticality * adv.Severity
+			if adv.Exploited != nil && *adv.Exploited <= day {
+				weight *= 10
+			}
+			if day > e.FixBy {
+				weight *= 5
+			}
+			want.Risk += weight
+			want.Open++
+		}
+		if got := a.summaryAtDay(day); got != want {
+			t.Fatalf("summary day %d = %+v, want %+v", day, got, want)
+		}
+	}
+}
+
 func TestCanonicalJSONIgnoresWhitespaceAndObjectKeyOrder(t *testing.T) {
 	left, err := canonicalJSON([]byte(`{"package":"libz","version":"1.0.0","day":0}`))
 	if err != nil {

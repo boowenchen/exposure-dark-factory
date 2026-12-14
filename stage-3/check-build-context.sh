@@ -5,7 +5,7 @@ set -eu
 context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT HUP INT TERM
 cp go.mod "$context/"
-cp main.go dashboard.go persistence.go "$context/"
+cp main.go dashboard.go persistence.go history.go "$context/"
 cp -R policy "$context/policy"
 cp -R version "$context/version"
 

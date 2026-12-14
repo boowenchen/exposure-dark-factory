@@ -64,6 +64,7 @@ func openApp(dir string) (*app, error) {
 	if err := a.loadSnapshot(); err != nil {
 		return nil, err
 	}
+	a.rebuildHistoryIndexes()
 	walPath := a.file + ".wal"
 	f, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -303,6 +304,7 @@ func (a *app) processBatch(batch []*writeJob) {
 		return
 	}
 	a.seq = startSeq + uint64(len(batch))
+	a.invalidateSummaryCache()
 	if a.seq%snapshotOps < uint64(len(batch)) { // threshold crossed; snapshot in this critical section
 		if e := a.snapshotAndTruncate(); e != nil {
 			log.Printf("snapshot deferred: %v", e)
@@ -332,6 +334,7 @@ func (a *app) restoreAfterFailedAppend(offset int64, sequence uint64) error {
 	if err := a.loadSnapshot(); err != nil {
 		return err
 	}
+	a.rebuildHistoryIndexes()
 	if err := a.replayWAL(); err != nil {
 		return err
 	}

@@ -130,18 +130,53 @@ type freezeRecord struct {
 	Day          int    `json:"day"`
 }
 type app struct {
-	mu      sync.RWMutex
-	s       storedState
-	file    string
-	wal     *os.File
-	seq     uint64
-	writes  chan *writeJob
-	stop    chan struct{}
-	stopped chan struct{}
+	mu                  sync.RWMutex
+	s                   storedState
+	file                string
+	wal                 *os.File
+	seq                 uint64
+	writes              chan *writeJob
+	stop                chan struct{}
+	stopped             chan struct{}
+	openExposureHistory map[string]int
+	scansByDeployment   map[string][]int
+	summaryMu           sync.Mutex
+	summaryCache        []summaryPoint
+	summaryCacheReady   bool
 }
 
 func emptyState() storedState {
 	return storedState{Teams: map[string]string{}, Tokens: map[string]caller{}, Ever: map[string]bool{}, Deployments: map[string]*deployment{}, InitialDeployments: map[string]deploymentSnapshot{}, Releases: map[string]map[string]int{}, ReleaseRecords: []releaseRecord{}, Yanks: map[string]bool{}, Freezes: []freezeRecord{}, Advisories: map[string]*advisory{}, Exposures: map[string]exposure{}, ExposureHistory: []exposure{}, Scans: []scanRecord{}, Changes: []changeRecord{}, Plans: map[string]any{}, Idempotency: map[string]idemRecord{}}
+}
+
+func exposureKey(deploymentID, advisoryID string) string {
+	return deploymentID + "/" + advisoryID
+}
+
+// rebuildHistoryIndexes reconstructs runtime-only indexes after snapshot/import restore.
+func (a *app) rebuildHistoryIndexes() {
+	a.openExposureHistory = make(map[string]int, len(a.s.Exposures))
+	for i, e := range a.s.ExposureHistory {
+		if e.ClosedDay == nil {
+			a.openExposureHistory[exposureKey(e.DeploymentID, e.AdvisoryID)] = i
+		}
+	}
+	a.scansByDeployment = make(map[string][]int, len(a.s.Deployments))
+	for i, scan := range a.s.Scans {
+		a.scansByDeployment[scan.DeploymentID] = append(a.scansByDeployment[scan.DeploymentID], i)
+	}
+	for _, indexes := range a.scansByDeployment {
+		sort.SliceStable(indexes, func(i, j int) bool {
+			return a.s.Scans[indexes[i]].Day < a.s.Scans[indexes[j]].Day
+		})
+	}
+}
+
+func (a *app) invalidateSummaryCache() {
+	a.summaryMu.Lock()
+	a.summaryCache = nil
+	a.summaryCacheReady = false
+	a.summaryMu.Unlock()
 }
 
 func packageKey(ecosystem, name string) string { return ecosystem + "/" + name }
@@ -767,6 +802,8 @@ func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 		n.InitialDeployments[d.ID] = deploymentSnapshot{Criticality: d.Criticality, Windows: append([]int{}, d.Windows...)}
 	}
 	a.s = n
+	a.rebuildHistoryIndexes()
+	a.invalidateSummaryCache()
 	w.WriteHeader(204)
 }
 func (a *app) importState(w http.ResponseWriter, r *http.Request) {
@@ -784,6 +821,8 @@ func (a *app) importState(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	a.s = next
+	a.rebuildHistoryIndexes()
+	a.invalidateSummaryCache()
 	w.WriteHeader(204)
 }
 
@@ -1354,10 +1393,38 @@ func (a *app) createAdvisory(w http.ResponseWriter, b []byte) {
 	adv := &advisory{ID: x.ID, Ecosystem: ecosystemField(x.Ecosystem), Package: x.Package, RangeJSON: x.Ranges, Severity: x.Severity, Likelihood: x.Likelihood, Day: x.Day}
 	a.s.Advisories[x.ID] = adv
 	for id := range a.s.Deployments {
-		a.reconcile(id, x.Day)
+		a.reconcileAdvisory(id, adv, x.Day)
 	}
 	a.s.Highest = x.Day
 	writeJSON(w, 201, map[string]any{"advisory": a.advisoryJSON(adv)})
+}
+
+func (a *app) reconcileAdvisory(deploymentID string, adv *advisory, day int) {
+	d := a.s.Deployments[deploymentID]
+	pk := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
+	ver := d.Packages[pk]
+	if ver == "" || adv.Day > day || !containsVersion(adv, ver) {
+		return
+	}
+	key := exposureKey(deploymentID, adv.ID)
+	if _, exists := a.s.Exposures[key]; exists {
+		return
+	}
+	days := 30
+	if adv.Severity >= 90 {
+		days = 7
+	} else if adv.Severity < 40 {
+		days = 180
+	} else if adv.Severity < 70 {
+		days = 90
+	}
+	e := exposure{DeploymentID: deploymentID, AdvisoryID: adv.ID, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days}
+	a.s.Exposures[key] = e
+	if a.openExposureHistory == nil {
+		a.rebuildHistoryIndexes()
+	}
+	a.openExposureHistory[key] = len(a.s.ExposureHistory)
+	a.s.ExposureHistory = append(a.s.ExposureHistory, e)
 }
 func (a *app) advisoryJSON(v *advisory) map[string]any {
 	return map[string]any{"advisory_id": v.ID, "ecosystem": ecosystemField(v.Ecosystem), "package": v.Package, "ranges": v.RangeJSON, "severity": v.Severity, "likelihood": v.Likelihood, "published_day": v.Day, "exploited_day": v.Exploited}
@@ -1433,12 +1500,19 @@ func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
 	d := a.s.Deployments[id]
 	d.Packages = next
 	d.LastScan = &x.Day
+	if a.scansByDeployment == nil {
+		a.rebuildHistoryIndexes()
+	}
 	a.s.Scans = append(a.s.Scans, scanRecord{DeploymentID: id, Day: x.Day, Packages: clonePackages(next)})
+	a.scansByDeployment[id] = append(a.scansByDeployment[id], len(a.s.Scans)-1)
 	a.reconcile(id, x.Day)
 	a.s.Highest = x.Day
 	writeJSON(w, 200, map[string]any{"deployment": a.deploymentJSON(d)})
 }
 func (a *app) reconcile(dep string, day int) {
+	if a.openExposureHistory == nil {
+		a.rebuildHistoryIndexes()
+	}
 	d := a.s.Deployments[dep]
 	for k, e := range a.s.Exposures {
 		if e.DeploymentID == dep {
@@ -1446,23 +1520,16 @@ func (a *app) reconcile(dep string, day int) {
 			pk := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
 			if d.Packages[pk] == "" || !containsVersion(adv, d.Packages[pk]) {
 				closed := day
-				for i := len(a.s.ExposureHistory) - 1; i >= 0; i-- {
-					h := &a.s.ExposureHistory[i]
-					if h.DeploymentID == e.DeploymentID && h.AdvisoryID == e.AdvisoryID && h.ClosedDay == nil {
-						h.ClosedDay = &closed
-						break
-					}
+				if i, ok := a.openExposureHistory[k]; ok && i >= 0 && i < len(a.s.ExposureHistory) {
+					a.s.ExposureHistory[i].ClosedDay = &closed
+					delete(a.openExposureHistory, k)
 				}
 				delete(a.s.Exposures, k)
 			} else {
 				e.Version = d.Packages[pk]
 				a.s.Exposures[k] = e
-				for i := len(a.s.ExposureHistory) - 1; i >= 0; i-- {
-					h := &a.s.ExposureHistory[i]
-					if h.DeploymentID == e.DeploymentID && h.AdvisoryID == e.AdvisoryID && h.ClosedDay == nil {
-						h.Version = e.Version
-						break
-					}
+				if i, ok := a.openExposureHistory[k]; ok && i >= 0 && i < len(a.s.ExposureHistory) {
+					a.s.ExposureHistory[i].Version = e.Version
 				}
 			}
 		}
@@ -1471,7 +1538,7 @@ func (a *app) reconcile(dep string, day int) {
 		pk := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
 		ver := d.Packages[pk]
 		if ver != "" && adv.Day <= day && containsVersion(adv, ver) {
-			key := dep + "/" + aid
+			key := exposureKey(dep, aid)
 			if _, exists := a.s.Exposures[key]; !exists {
 				days := 30
 				if adv.Severity >= 90 {
@@ -1481,8 +1548,13 @@ func (a *app) reconcile(dep string, day int) {
 				} else if adv.Severity < 70 {
 					days = 90
 				}
-				a.s.Exposures[key] = exposure{DeploymentID: dep, AdvisoryID: aid, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days}
-				a.s.ExposureHistory = append(a.s.ExposureHistory, exposure{DeploymentID: dep, AdvisoryID: aid, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days})
+				e := exposure{DeploymentID: dep, AdvisoryID: aid, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days}
+				a.s.Exposures[key] = e
+				if a.openExposureHistory == nil {
+					a.rebuildHistoryIndexes()
+				}
+				a.openExposureHistory[key] = len(a.s.ExposureHistory)
+				a.s.ExposureHistory = append(a.s.ExposureHistory, e)
 			}
 		}
 	}
@@ -1616,12 +1688,21 @@ func (a *app) deploymentViewsAt(day int) map[string]*deployment {
 
 func (a *app) exposuresAt(day int) []exposure {
 	latestScan := make(map[string]*scanRecord)
-	for i := range a.s.Scans {
-		s := &a.s.Scans[i]
-		if s.Day <= day {
-			prev := latestScan[s.DeploymentID]
-			if prev == nil || s.Day >= prev.Day {
-				latestScan[s.DeploymentID] = s
+	if a.scansByDeployment == nil {
+		for i := range a.s.Scans {
+			s := &a.s.Scans[i]
+			if s.Day <= day {
+				prev := latestScan[s.DeploymentID]
+				if prev == nil || s.Day >= prev.Day {
+					latestScan[s.DeploymentID] = s
+				}
+			}
+		}
+	} else {
+		for deploymentID, indexes := range a.scansByDeployment {
+			pos := sort.Search(len(indexes), func(i int) bool { return a.s.Scans[indexes[i]].Day > day })
+			if pos > 0 {
+				latestScan[deploymentID] = &a.s.Scans[indexes[pos-1]]
 			}
 		}
 	}
@@ -1784,24 +1865,16 @@ func (a *app) summary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	day := a.s.Highest
-	rows := make([]exposure, 0, len(a.s.Exposures))
-	var deploymentViews map[string]*deployment
 	if asOf != nil {
 		day = *asOf
-		rows = a.exposuresAt(day)
-		deploymentViews = a.deploymentViewsAt(day)
-	} else {
-		for _, e := range a.s.Exposures {
-			rows = append(rows, e)
-		}
+		totals := a.summaryAtDay(day)
+		writeJSON(w, 200, map[string]any{"day": day, "open_exposures": totals.Open, "overdue": totals.Overdue, "exploited_open": totals.Exploited, "risk": totals.Risk})
+		return
 	}
 	overdue, exploited, risk := 0, 0, 0
-	for _, e := range rows {
+	for _, e := range a.s.Exposures {
 		adv := a.s.Advisories[e.AdvisoryID]
 		d := a.s.Deployments[e.DeploymentID]
-		if asOf != nil {
-			d = deploymentViews[e.DeploymentID]
-		}
 		if day > e.FixBy {
 			overdue++
 		}
@@ -1817,7 +1890,7 @@ func (a *app) summary(w http.ResponseWriter, r *http.Request) {
 		}
 		risk += weight
 	}
-	writeJSON(w, 200, map[string]any{"day": day, "open_exposures": len(rows), "overdue": overdue, "exploited_open": exploited, "risk": risk})
+	writeJSON(w, 200, map[string]any{"day": day, "open_exposures": len(a.s.Exposures), "overdue": overdue, "exploited_open": exploited, "risk": risk})
 }
 
 type tokenBody struct {
