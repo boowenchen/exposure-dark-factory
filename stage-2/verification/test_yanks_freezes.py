@@ -25,9 +25,7 @@ def test_yank_response_shape_and_released_text(w, eco):
     v = VER[e][2]
     expect(w.release("libz", v, 0, eco=eco), 201)
     r = yank_ok(w, "libz", v, 9, eco=eco)
-    day = r["yank"].pop("day")
-    assert r == {"yank": {"ecosystem": e, "package": "libz", "version": v}}
-    assert day in (0, 9)          # release day or yank day: see test_yank_record_day (ambiguous)
+    assert r == {"yank": {"ecosystem": e, "package": "libz", "version": v, "day": 9}}   # day of the yank (ruling)
     assert w.summary()["day"] == 9                       # a 200 raises the highest day
 
 
@@ -37,17 +35,20 @@ def test_yank_response_shape_and_released_text(w, eco):
 def test_yank_by_equivalent_text_names_release_as_released(w, eco, released, named):
     expect(w.release("libz", released, 0, eco=eco), 201)
     r = yank_ok(w, "libz", named, 3, eco=eco)
-    assert r["yank"]["version"] == released and r["yank"]["day"] in (0, 3)
+    assert r["yank"]["version"] == released and r["yank"]["day"] == 3
     expect(w.yank("libz", released, 3, eco=eco), 409, "already_yanked")
     expect(w.yank("libz", named, 3, eco=eco), 409, "already_yanked")
 
 
-@pytest.mark.ambiguous
 def test_yank_record_day(w):
-    """spec: request day 9 -> {"yank": {..."day": 9}} while 'the answer names that release as it was released'.
-    Is `day` the yank's day or the release's day?  Reported as a question.  Release on day 0, yank on day 9."""
+    """coordinator ruling: the answer is the release as released (text) with `day` = the yank request's day.
+    Release on day 0, yank on day 9; a replay of the key returns the same body."""
     expect(w.release("libz", "1.0.0", 0), 201)
-    assert yank_ok(w, "libz", "1.0.0", 9)["yank"]["day"] == 9
+    b = {"package": "libz", "version": "1.0.0", "day": 9}
+    r = expect(w.feed.post("/yanks", b, k="ydk"), 200)
+    assert r.json()["yank"]["day"] == 9
+    again = w.feed.post("/yanks", b, k="ydk")
+    assert (again.status_code, again.json()) == (200, r.json())
 
 
 def test_yank_errors_and_precedence(w):
