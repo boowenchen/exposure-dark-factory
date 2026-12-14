@@ -57,7 +57,9 @@ def test_token_validation_and_404(w):
     expect(team_tok(w, "nope", "q"), 404, "not_found")
     # unknown-team 404 comes after body validation and before key/stale
     w.release("libz", "1.0.0", day=9)
-    expect(team_tok(w, "nope", "q", day=1), 404, "not_found")
+    # body-referenced team is a state lookup: stale_time first, then 404, then token_taken
+    expect(team_tok(w, "nope", "q", day=1), 409, "stale_time")
+    expect(team_tok(w, "nope", FEED, day=9), 404, "not_found")
     expect(team_tok(w, "t1", "q", day=1), 409, "stale_time")
     expect(team_tok(w, "t1", FEED, day=1), 409, "stale_time")   # stale before token_taken
     expect(team_tok(w, "t1", FEED, day=9), 409, "token_taken")
