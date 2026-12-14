@@ -104,6 +104,7 @@ type idemRecord struct {
 	Body        []byte `json:"body"`
 }
 type storedState struct {
+	SchemaVersion      int                           `json:"schema_version,omitempty"`
 	Teams              map[string]string             `json:"teams"`
 	Tokens             map[string]caller             `json:"tokens"`
 	Ever               map[string]bool               `json:"ever_tokens"`
@@ -146,7 +147,7 @@ type app struct {
 }
 
 func emptyState() storedState {
-	return storedState{Teams: map[string]string{}, Tokens: map[string]caller{}, Ever: map[string]bool{}, Deployments: map[string]*deployment{}, InitialDeployments: map[string]deploymentSnapshot{}, Releases: map[string]map[string]int{}, ReleaseRecords: []releaseRecord{}, Yanks: map[string]bool{}, Freezes: []freezeRecord{}, Advisories: map[string]*advisory{}, Exposures: map[string]exposure{}, ExposureHistory: []exposure{}, Scans: []scanRecord{}, Changes: []changeRecord{}, Plans: map[string]any{}, Idempotency: map[string]idemRecord{}}
+	return storedState{SchemaVersion: 3, Teams: map[string]string{}, Tokens: map[string]caller{}, Ever: map[string]bool{}, Deployments: map[string]*deployment{}, InitialDeployments: map[string]deploymentSnapshot{}, Releases: map[string]map[string]int{}, ReleaseRecords: []releaseRecord{}, Yanks: map[string]bool{}, Freezes: []freezeRecord{}, Advisories: map[string]*advisory{}, Exposures: map[string]exposure{}, ExposureHistory: []exposure{}, Scans: []scanRecord{}, Changes: []changeRecord{}, Plans: map[string]any{}, Idempotency: map[string]idemRecord{}}
 }
 
 func exposureKey(deploymentID, advisoryID string) string {
@@ -733,12 +734,50 @@ func (a *app) testRoute(w http.ResponseWriter, r *http.Request) {
 	case "POST /_test/reset":
 		a.reset(w, r)
 	case "GET /_test/export":
-		writeJSON(w, 200, a.s)
+		writeJSON(w, 200, a.exportState())
 	case "POST /_test/import":
 		a.importState(w, r)
 	default:
 		fail(w, 404, "not_found")
 	}
+}
+
+func (a *app) exportState() storedState {
+	s := a.s
+	s.SchemaVersion = 3
+	s.ExposureHistory = append([]exposure(nil), a.s.ExposureHistory...)
+	sort.Slice(s.ExposureHistory, func(i, j int) bool {
+		left, right := s.ExposureHistory[i], s.ExposureHistory[j]
+		if left.DeploymentID != right.DeploymentID {
+			return left.DeploymentID < right.DeploymentID
+		}
+		if left.AdvisoryID != right.AdvisoryID {
+			return left.AdvisoryID < right.AdvisoryID
+		}
+		if left.OpenedDay != right.OpenedDay {
+			return left.OpenedDay < right.OpenedDay
+		}
+		if left.ClosedDay == nil && right.ClosedDay != nil {
+			return false
+		}
+		if left.ClosedDay != nil && right.ClosedDay == nil {
+			return true
+		}
+		if left.ClosedDay != nil && right.ClosedDay != nil && *left.ClosedDay != *right.ClosedDay {
+			return *left.ClosedDay < *right.ClosedDay
+		}
+		if left.Version != right.Version {
+			return left.Version < right.Version
+		}
+		if left.Ecosystem != right.Ecosystem {
+			return left.Ecosystem < right.Ecosystem
+		}
+		if left.Package != right.Package {
+			return left.Package < right.Package
+		}
+		return left.FixBy < right.FixBy
+	})
+	return s
 }
 
 type resetBody struct {
@@ -815,10 +854,16 @@ func (a *app) importState(w http.ResponseWriter, r *http.Request) {
 	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(b, &fields)
-	if _, alreadyVersioned := fields["as_of_floor"]; !alreadyVersioned {
-		if _, isStage2 := fields["yanks"]; isStage2 {
-			next.AsOfFloor = next.Highest
-		}
+	stage3Export := next.SchemaVersion == 3
+	if _, hasStage3Releases := fields["release_records"]; hasStage3Releases {
+		stage3Export = true // compatibility with stage-3 exports made before the marker
+	}
+	if !stage3Export {
+		// Stage-1/2 formats have no retained as_of history, so the imported snapshot day
+		// is the earliest queryable point. Stage-3 exports preserve their existing floor.
+		next.AsOfFloor = next.Highest
+	} else if next.SchemaVersion == 0 {
+		next.SchemaVersion = 3
 	}
 	a.s = next
 	a.rebuildHistoryIndexes()
@@ -942,7 +987,7 @@ func validState(s *storedState) bool {
 	if !normalizeStateEcosystems(s) {
 		return false
 	}
-	if s.Teams == nil || s.Tokens == nil || s.Ever == nil || s.Deployments == nil || s.Releases == nil || s.Advisories == nil || s.Exposures == nil || s.ExposureHistory == nil || s.Scans == nil || s.Changes == nil || s.Plans == nil || s.Idempotency == nil || s.Highest < 0 {
+	if s.SchemaVersion != 0 && s.SchemaVersion != 3 || s.Teams == nil || s.Tokens == nil || s.Ever == nil || s.Deployments == nil || s.Releases == nil || s.Advisories == nil || s.Exposures == nil || s.ExposureHistory == nil || s.Scans == nil || s.Changes == nil || s.Plans == nil || s.Idempotency == nil || s.Highest < 0 {
 		return false
 	}
 	for _, held := range s.Ever {
@@ -1392,7 +1437,12 @@ func (a *app) createAdvisory(w http.ResponseWriter, b []byte) {
 	}
 	adv := &advisory{ID: x.ID, Ecosystem: ecosystemField(x.Ecosystem), Package: x.Package, RangeJSON: x.Ranges, Severity: x.Severity, Likelihood: x.Likelihood, Day: x.Day}
 	a.s.Advisories[x.ID] = adv
+	deploymentIDs := make([]string, 0, len(a.s.Deployments))
 	for id := range a.s.Deployments {
+		deploymentIDs = append(deploymentIDs, id)
+	}
+	sort.Strings(deploymentIDs)
+	for _, id := range deploymentIDs {
 		a.reconcileAdvisory(id, adv, x.Day)
 	}
 	a.s.Highest = x.Day
@@ -1534,7 +1584,13 @@ func (a *app) reconcile(dep string, day int) {
 			}
 		}
 	}
-	for aid, adv := range a.s.Advisories {
+	advisoryIDs := make([]string, 0, len(a.s.Advisories))
+	for aid := range a.s.Advisories {
+		advisoryIDs = append(advisoryIDs, aid)
+	}
+	sort.Strings(advisoryIDs)
+	for _, aid := range advisoryIDs {
+		adv := a.s.Advisories[aid]
 		pk := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
 		ver := d.Packages[pk]
 		if ver != "" && adv.Day <= day && containsVersion(adv, ver) {

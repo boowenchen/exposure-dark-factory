@@ -84,6 +84,91 @@ func TestSummaryTimelineMatchesReferenceAcrossHistory(t *testing.T) {
 	}
 }
 
+func TestStage3ExportImportPreservesAsOfHistory(t *testing.T) {
+	dir := t.TempDir()
+	a, err := openApp(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[{"team_id":"t1","token":"teamtoken"}],"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":2,"windows":[0,1,2,3,4,5,6]}],"feed_token":"feedtoken","scanner_token":"scantoken","ops_token":"opstoken"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+	}
+	feed := http.Header{"Authorization": []string{"Bearer feedtoken"}}
+	scanner := http.Header{"Authorization": []string{"Bearer scantoken"}}
+	ops := http.Header{"Authorization": []string{"Bearer opstoken"}}
+	post := func(path, key, body string, headers http.Header) {
+		t.Helper()
+		h := headers.Clone()
+		h.Set("Idempotency-Key", key)
+		if got := requestApp(t, a, "POST", path, h, body); got.Code < 200 || got.Code >= 300 {
+			t.Fatalf("POST %s: %d %s", path, got.Code, got.Body.String())
+		}
+	}
+	post("/releases", "rel-a", `{"ecosystem":"heron","package":"libz","version":"1.0.0","day":0}`, feed)
+	post("/releases", "rel-b", `{"ecosystem":"heron","package":"libz","version":"1.1.0","day":0}`, feed)
+	post("/advisories", "adv-a", `{"ecosystem":"heron","advisory_id":"A1","package":"libz","ranges":[{"introduced":null,"fixed":"1.1.0"}],"severity":75,"likelihood":100,"day":1}`, feed)
+	post("/deployments/d1/scans", "scan-a", `{"day":2,"packages":[{"ecosystem":"heron","package":"libz","version":"1.0.0"}]}`, scanner)
+	post("/deployments/d1/scans", "scan-b", `{"day":5,"packages":[{"ecosystem":"heron","package":"libz","version":"1.1.0"}]}`, scanner)
+
+	before := make([][]byte, 6)
+	for day := 0; day <= 5; day++ {
+		before[day] = append([]byte(nil), requestApp(t, a, "GET", fmt.Sprintf("/summary?as_of=%d", day), ops, "").Body.Bytes()...)
+	}
+	exported := requestApp(t, a, "GET", "/_test/export", nil, "")
+	if exported.Code != 200 {
+		t.Fatalf("export: %d %s", exported.Code, exported.Body.String())
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(exported.Body.Bytes(), &document); err != nil {
+		t.Fatal(err)
+	}
+	if string(document["schema_version"]) != "3" {
+		t.Fatalf("export schema_version = %s, want 3", document["schema_version"])
+	}
+	if got := requestApp(t, a, "POST", "/_test/import", nil, exported.Body.String()); got.Code != 204 {
+		t.Fatalf("import: %d %s", got.Code, got.Body.String())
+	}
+	for day := 0; day <= 5; day++ {
+		got := requestApp(t, a, "GET", fmt.Sprintf("/summary?as_of=%d", day), ops, "")
+		if got.Code != 200 || !bytes.Equal(got.Body.Bytes(), before[day]) {
+			t.Fatalf("summary after round trip on day %d: %d %s; want 200 %s", day, got.Code, got.Body.String(), before[day])
+		}
+	}
+	exportedAgain := requestApp(t, a, "GET", "/_test/export", nil, "")
+	if !bytes.Equal(exportedAgain.Body.Bytes(), exported.Body.Bytes()) {
+		t.Fatal("stage-3 export changed after import round trip")
+	}
+	if err := a.close(); err != nil {
+		t.Fatal(err)
+	}
+	a = nil
+	a, err = openApp(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exportedAfterRestart := requestApp(t, a, "GET", "/_test/export", nil, "")
+	if !bytes.Equal(exportedAfterRestart.Body.Bytes(), exported.Body.Bytes()) {
+		t.Fatal("stage-3 export changed after restart")
+	}
+
+	// A legacy stage-1/2 document has no stage-3 marker or release records. Its as_of
+	// history is not portable, so imported reads must start at the snapshot's highest day.
+	delete(document, "schema_version")
+	delete(document, "release_records")
+	legacy, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := requestApp(t, a, "POST", "/_test/import", nil, string(legacy)); got.Code != 204 {
+		t.Fatalf("legacy import: %d %s", got.Code, got.Body.String())
+	}
+	if got := requestApp(t, a, "GET", "/summary?as_of=4", ops, ""); got.Code != 422 {
+		t.Fatalf("legacy import as_of below highest = %d %s; want 422", got.Code, got.Body.String())
+	}
+}
+
 func TestCanonicalJSONIgnoresWhitespaceAndObjectKeyOrder(t *testing.T) {
 	left, err := canonicalJSON([]byte(`{"package":"libz","version":"1.0.0","day":0}`))
 	if err != nil {
