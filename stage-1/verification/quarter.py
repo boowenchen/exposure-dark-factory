@@ -90,6 +90,7 @@ def play(q, service=None, check=True):
     w = World(q["reset"]) if service else None
     m = Model(q["reset"])
     loss = 0
+    rows = []
     plan_ms = []
     import time
 
@@ -147,9 +148,21 @@ def play(q, service=None, check=True):
             by.setdefault(u["deployment_id"], dict(m.deps[u["deployment_id"]]["packages"]))[u["package"]] = u["version"]
         for dep, run in by.items():
             both_scan(dep, run, d)
-        day_loss = sum(m.weight(dd, aa, d) for (dd, aa) in m.expo)
+        day_loss = 0
+        for (dd, aa) in m.expo:
+            wt = m.weight(dd, aa, d)
+            day_loss += wt
+            rows.append((wt, m.advs[aa]["package"], m.expo[(dd, aa)]["version"], aa))
         if w:
             s = w.summary()
             assert s["risk"] == day_loss and s["day"] == d, (d, s, day_loss)
         loss += day_loss
+    # split: closable = some version released by the end of the quarter, newer than what was running and
+    # outside every range of the advisory, exists; unclosable = none ever does
+    closable = 0
+    for wt, pkg, ver, aid in rows:
+        rg = m.advs[aid]["ranges"]
+        if any(vt(v) > vt(ver) and not inside(v, rg) for v in m.releases.get(pkg, ())):
+            closable += wt
+    play.split = {"closable": closable, "unclosable": loss - closable}
     return loss, plan_ms
