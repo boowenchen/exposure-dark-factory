@@ -139,7 +139,7 @@ def test_reset_resets_day_and_everything(w):
 
 def test_release_shape_and_conflicts(w):
     r = expect(w.release("libz", "1.2.0", day=3), 201)
-    assert r.json() == {"release": {"package": "libz", "version": "1.2.0", "day": 3}}
+    assert r.json() == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 3, "requires": []}}
     expect(w.release("libz", "1.2.0", day=3), 409, "already_released")
     expect(w.release("libz", "1.2.0", day=7), 409, "already_released")
     expect(w.release("libq", "1.2.0", day=7), 201)
@@ -150,7 +150,7 @@ def test_release_shape_and_conflicts(w):
 def test_advisory_shape_and_flow(w):
     ranges = [{"introduced": "1.0.0", "fixed": "1.2.0"}, {"introduced": None, "fixed": "0.5.0"}]
     r = expect(w.advise("A1", ranges=ranges, sev=75, lik=120, day=3), 201)
-    want = {"advisory": {"advisory_id": "A1", "package": "libz", "ranges": ranges, "severity": 75,
+    want = {"advisory": {"advisory_id": "A1", "ecosystem": "plain", "package": "libz", "ranges": ranges, "severity": 75,
                          "likelihood": 120, "published_day": 3, "exploited_day": None}}
     assert r.json() == want
     expect(w.advise("A1", day=3), 409, "already_exists")

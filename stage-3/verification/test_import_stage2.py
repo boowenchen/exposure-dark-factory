@@ -7,6 +7,7 @@ import pytest
 
 import lib
 from lib import *
+from lib3 import rq
 from test_import_stage1 import Recorder, strip_eco
 
 VER = {"plain": lambda r: f"{r.randint(1, 2)}.{r.randint(0, 4)}.0", "wren": lambda r: f"{r.randint(1, 2)}.{r.randint(0, 4)}.0",

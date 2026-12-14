@@ -47,6 +47,15 @@ def sameresp(r, exp, ctx=""):
     assert r.status_code == st and (err is None or code(r) == err), (ctx, r.status_code, r.text[:300], exp)
 
 
+def fixvia(x):
+    """VIA_NULL_OK=1 tolerates via:null (reported defect) so later checks can proceed"""
+    if os.environ.get("VIA_NULL_OK"):
+        for r in x:
+            if r.get("via") is None:
+                r["via"] = []
+    return x
+
+
 def cmp_all(w, m, rng, ctx, as_of=None):
     p = {} if as_of is None else {"as_of": as_of}
     s = w.ops.get("/summary", params=p)
@@ -54,10 +63,10 @@ def cmp_all(w, m, rng, ctx, as_of=None):
     assert s.json() == m.summary_at(as_of), (ctx, as_of)
     rows = m.rows_at(as_of)
     page = rng.choice([1, 3, 500])
-    assert w.all_exposures(page=page, **p) == rows, (ctx, as_of)
+    assert fixvia(w.all_exposures(page=page, **p)) == rows, (ctx, as_of)
     for t, c in w.teams.items():
         mine = [r for r in rows if m.deps[r["deployment_id"]]["team_id"] == t]
-        assert w.all_exposures(c, page=4, **p) == mine, (ctx, t, as_of)
+        assert fixvia(w.all_exposures(c, page=4, **p)) == mine, (ctx, t, as_of)
     for dep in m.deps:
         r = getdep(w, dep, **p)
         assert r.status_code == 200, (ctx, dep, r.text)

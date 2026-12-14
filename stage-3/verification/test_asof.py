@@ -123,7 +123,7 @@ def test_as_of_bounds():
         expect(w.ops.get(path, params={"as_of": 0}), 200)
         expect(w.ops.get(path, params={"as_of": 10}), 422, "validation_failed")
     # highest accepted day rises only with 200/201: a refused request does not widen the range
-    expect(w.release("libz", "9.9.9", 50, requires=[rq("libz")]), 422)
+    expect(rel(w, "libz", "9.9.9", 50, requires=[rq("libz")]), 422)
     expect(w.ops.get("/summary", params={"as_of": 10}), 422, "validation_failed")
     expect(w.release("libz", "1.0.0", 50), 409, "already_released")
     expect(w.ops.get("/summary", params={"as_of": 10}), 422, "validation_failed")

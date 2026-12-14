@@ -11,7 +11,7 @@ def ok(r):
 
 def test_release_always_shows_requires(w):
     r = ok(rel(w, "libz", "1.0.0"))
-    assert r == {"package": "libz", "version": "1.0.0", "day": 0, "requires": []}
+    assert r == {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 0, "requires": []}
     r = ok(rel(w, "libz", "1.1.0", requires=[]))
     assert r["requires"] == []
     r = ok(rel(w, "api", "1.0.0", eco="wren", requires=[rq("libz", "1.0.0", "2.0.0")]))

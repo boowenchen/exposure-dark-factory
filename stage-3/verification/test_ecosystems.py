@@ -27,7 +27,7 @@ def all_texts():
 @pytest.mark.parametrize("eco", [None, *ECOS])
 def test_release_record_has_ecosystem(w, eco):
     r = expect(w.release("libz", "1.0.0", 0, eco=eco), 201)
-    assert r.json() == {"release": {"ecosystem": eco or "plain", "package": "libz", "version": "1.0.0", "day": 0}}
+    assert r.json() == {"release": {"ecosystem": eco or "plain", "package": "libz", "version": "1.0.0", "day": 0, "requires": []}}
 
 
 @pytest.mark.parametrize("bad", BAD_ECO)
@@ -119,7 +119,7 @@ def test_release_version_validity_all_texts(w, eco):
         r = w.release(f"p{i}", t, 0, eco=eco)
         if vers.valid(eco, t):
             expect(r, 201)
-            assert r.json()["release"] == {"ecosystem": eco, "package": f"p{i}", "version": t, "day": 0}, t
+            assert r.json()["release"] == {"ecosystem": eco, "package": f"p{i}", "version": t, "day": 0, "requires": []}, t
         else:
             assert r.status_code == 422 and code(r) == "validation_failed", (eco, t, r.status_code, r.text[:120])
 
@@ -312,7 +312,7 @@ def test_equal_text_variants_in_ranges_and_scans(w, eco):
 
 # ------------------------------------------------------------------ exposure listing
 EXPO_KEYS = {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day", "fix_by",
-             "exploited", "overdue"}
+             "exploited", "overdue", "via"}
 
 
 def _two_ecosystem_world():

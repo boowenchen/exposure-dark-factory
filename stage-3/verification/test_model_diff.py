@@ -5,6 +5,8 @@ import random
 
 import pytest
 
+pytestmark = pytest.mark.skip(reason="stage-1 response shapes (no ecosystem/requires/via); superseded by test_model3.py")
+
 from lib import *
 from refmodel import Model
 

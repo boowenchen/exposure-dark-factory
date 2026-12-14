@@ -18,7 +18,6 @@ Readings (marked where the spec leaves room):
 from __future__ import annotations
 
 import copy
-import functools
 import itertools
 
 import vers
@@ -319,7 +318,7 @@ class Model3(Model2):
                     continue
                 best = min(len(s) for s in sets)
                 cand = [s for s in sets if len(s) == best]
-                cand.sort(key=functools.cmp_to_key(self._setcmp))   # ruling: (package, version) pairs in package order
+                cand = self._ordered(cand)
                 per = {**per, dep: {**per.get(dep, {}), **cand[0]}}
                 added = True
                 break
@@ -328,6 +327,15 @@ class Model3(Model2):
         ups = [{"deployment_id": dep, "ecosystem": e, "package": p, "version": t}
                for dep in sorted(per) for (e, p), t in sorted(per[dep].items())]
         return ups, ambiguous
+
+    def _ordered(self, sets):
+        out = []
+        for x in sets:
+            i = len(out)
+            while i > 0 and self._setcmp(out[i - 1], x) > 0:
+                i -= 1
+            out.insert(i, x)
+        return out
 
     @staticmethod
     def _setcmp(a, b):
