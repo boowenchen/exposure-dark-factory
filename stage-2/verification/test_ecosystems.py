@@ -335,7 +335,8 @@ def test_exposure_records_and_filter():
     w = _two_ecosystem_world()
     allx = w.all_exposures(page=500)
     assert len(allx) == 15 and all(set(e) == EXPO_KEYS for e in allx)
-    assert allx == sorted(allx, key=lambda e: (e["deployment_id"], e["advisory_id"]))
+    ids = [(e["deployment_id"], e["advisory_id"]) for e in allx]
+    assert ids == sorted(ids)
     want_eco = {"A1": "wren", "A2": "crane", "A3": "plain", "A4": "heron", "A5": "wren"}
     for e in allx:
         assert e["ecosystem"] == want_eco[e["advisory_id"]]

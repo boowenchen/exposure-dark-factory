@@ -227,8 +227,12 @@ def inside(eco, v, ranges):
 
 def ranks(eco, texts):
     """equal versions share a rank"""
-    import functools
-    ts = sorted(set(texts), key=functools.cmp_to_key(lambda x, y: cmp(eco, x, y)))
+    ts = []
+    for t in sorted(set(texts)):          # insertion sort by the ecosystem's order
+        i = len(ts)
+        while i > 0 and cmp(eco, ts[i - 1], t) > 0:
+            i -= 1
+        ts.insert(i, t)
     out, r = {}, -1
     prev = None
     for t in ts:
