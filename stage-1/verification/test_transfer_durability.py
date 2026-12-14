@@ -221,3 +221,60 @@ def lib_world_no_reply():
 
 
 import lib  # noqa: E402
+
+
+def test_kill_during_mixed_concurrent_writes_every_ack_replays_identically(w, restart):
+    """Writers of releases, advisories, scans, changes and plans each keep (key, path, body, response)
+    for every 2xx answer; after kill -9 + restart each replay returns the identical status and body."""
+    import threading
+    import time
+    for v in ("1.0.0", "1.1.0", "1.2.0"):
+        assert w.release("libz", v, 0).status_code == 201
+    acked, lock, stop = [], threading.Lock(), threading.Event()
+
+    def writer(n):
+        feed, scan, ops = Caller(FEED), Caller(SCAN), Caller(OPS)
+        i = 0
+        while not stop.is_set():
+            i += 1
+            k = key()
+            kind = (n + i) % 5
+            if kind == 0:
+                c, path, body = feed, "/releases", {"package": "libq", "version": f"5.{n}.{i}", "day": 0}
+            elif kind == 1:
+                c, path, body = feed, "/advisories", {"advisory_id": f"X{n}-{i}", "package": "libz",
+                                                      "ranges": [{"introduced": None, "fixed": "1.2.0"}],
+                                                      "severity": 50, "likelihood": 5, "day": 0}
+            elif kind == 2:
+                c, path, body = scan, f"/deployments/d{1 + n % 3}/scans", {"day": 0, "packages": [
+                    {"package": "libz", "version": "1.0.0"}]}
+            elif kind == 3:
+                c, path, body = ops, f"/deployments/d{1 + n % 3}/changes", {"day": 0, "criticality": 1 + i % 5}
+            else:
+                c, path, body = ops, "/tokens", {"team_id": "t1", "token": f"kt-{n}-{i}", "day": 0}
+            try:
+                r = c.post(path, body, k=k)
+            except Exception:  # noqa: BLE001
+                return
+            if r.status_code in (200, 201):
+                with lock:
+                    acked.append((c.bearer, path, body, k, r.status_code, r.json()))
+    ts = [threading.Thread(target=writer, args=(n,)) for n in range(10)]
+    for t in ts:
+        t.start()
+    time.sleep(2.0)
+    restart()
+    stop.set()
+    for t in ts:
+        t.join()
+    assert len(acked) > 20
+    bad = []
+    for tok, path, body, k, st, js in acked:
+        # tokens rotated by the burst only matter for t1; replay with the caller's own current token
+        who = tok
+        if who is None or tok.startswith("tt-"):
+            who = OPS
+        r = Caller(who).post(path, body, k=k)
+        if (r.status_code, r.json()) != (st, js):
+            bad.append((path, st, r.status_code))
+    assert not bad, f"{len(bad)}/{len(acked)} acknowledged responses not replayed identically, e.g. {bad[:3]}"
