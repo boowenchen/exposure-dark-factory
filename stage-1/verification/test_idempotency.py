@@ -76,6 +76,24 @@ def test_body_equivalence_ignores_key_order(w):
     assert (b.status_code, b.json()) == (201, a.json())
 
 
+def test_body_equivalence_is_parsed_json_but_values_and_lists_matter(w):
+    for pkg_body in (b'{"day":0,"advisory_id":"A1","package":"libz","ranges":[{"introduced":"1.0.0","fixed":"1.2.0"},{"introduced":null,"fixed":"0.5.0"}],"severity":5,"likelihood":9}',):
+        k = key()
+        a = w.feed.req("POST", "/advisories", raw=pkg_body, k=k)
+        expect(a, 201)
+        # nested key order and whitespace differ, list order and values equal: replay
+        b = w.feed.req("POST", "/advisories", k=k, raw=b'''{ "likelihood" : 9, "severity":5,
+          "ranges":[ {"fixed":"1.2.0","introduced":"1.0.0"}, {"fixed":"0.5.0","introduced":null} ],
+          "package":"libz","advisory_id":"A1","day":0 }''')
+        assert (b.status_code, b.json()) == (201, a.json())
+        # list order differs => different body
+        c = w.feed.req("POST", "/advisories", k=k, raw=b'{"day":0,"advisory_id":"A1","package":"libz","ranges":[{"introduced":null,"fixed":"0.5.0"},{"introduced":"1.0.0","fixed":"1.2.0"}],"severity":5,"likelihood":9}')
+        expect(c, 409, "idempotency_key_reuse")
+        # one value differs => different body
+        d = w.feed.req("POST", "/advisories", k=k, raw=pkg_body.replace(b'"severity":5', b'"severity":6'))
+        expect(d, 409, "idempotency_key_reuse")
+
+
 def test_validation_precedes_key_check(w):
     k = key()
     expect(w.release("libz", "1.0.0", k=k), 201)

@@ -78,6 +78,28 @@ def test_full_volume_latency():
     assert ops.get("/summary").json() == s or True
     s2 = ops.get("/summary").json()
     assert s2["open_exposures"] == s["open_exposures"]
+    # 50 concurrent mixed requests at full volume, each under 1 s
+    from test_concurrency import blast, statuses, slowest
+    cs = [Caller(OPS, http) for _ in range(50)]
+    sc = [Caller(SCAN, http) for _ in range(50)]
+    rel = [Caller(FEED, http) for _ in range(50)]
+    # one shared client would serialise; use independent connections per thread
+    def one(i):
+        d = f"dep{(i * 7) % 300:03d}"
+        if i % 5 == 0:
+            return cs[i].get("/exposures", params={"limit": 500})
+        if i % 5 == 1:
+            return cs[i].get("/summary")
+        if i % 5 == 2:
+            run = [{"package": f"pkg-{j:02d}", "version": "1.3.0"} for j in range(i % 30)]
+            return sc[i].post(f"/deployments/{d}/scans", {"day": 1, "packages": run})
+        if i % 5 == 3:
+            return rel[i].post("/releases", {"package": f"pkg-{i:02d}", "version": f"2.{i}.0", "day": 1})
+        return cs[i].post("/deployments/" + d + "/changes", {"day": 1, "criticality": 1 + i % 5})
+    res = blast(one)
+    print("full-volume 50-way:", statuses(res), f"slowest {slowest(res)*1000:.0f} ms")
+    assert set(statuses(res)) == {200, 201}, statuses(res)
+    assert slowest(res) < 1.0
     by = {}
     for l, d in LAT:
         by.setdefault(l, []).append(d)
