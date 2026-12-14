@@ -26,6 +26,11 @@
 //     target but still says what it requires).
 //  7. Ranks also cover every requirement bound, in the required package's ranks, even for a
 //     package with no release yet.
+//  8. Advisories carry the ranges and severity of their last amendment up to Input.Day
+//     (stage 4) and ExploitedDay as flagged (a flag's `since`, else its day). A withdrawn
+//     advisory is left out of Advisories: Check recomputes exposures from Advisories.
+//  9. Exposures lists every open exposure, accepted ones too, with AcceptedUntil set as
+//     the record's `accepted_until` reads on Input.Day; FixBy follows stage-4 rule 5.
 //  5. An Upgrade's Version maps back to the one release with that rank; the plan names it
 //     with the text as it was released.
 package policy
@@ -103,7 +108,15 @@ type Exposure struct {
 	AdvisoryID   string
 	OpenedDay    int
 	FixBy        int
+	// AcceptedUntil (stage 4, "Accepted risk") is the highest `until` among the acceptances
+	// of the exposure's deployment and advisory that cover Input.Day (from <= Day <= until),
+	// or nil when none does.
+	AcceptedUntil *int
 }
+
+// Accepted reports whether the exposure is accepted on day: its weight is then 0, it is
+// not on the starting policy's list and rule 4 does not count it.
+func (e *Exposure) Accepted(day int) bool { return e.AcceptedUntil != nil && *e.AcceptedUntil >= day }
 
 // Release is one release of a package.
 type Release struct {

@@ -50,10 +50,11 @@ type release struct {
 }
 
 type exposure struct {
-	DeploymentID string `json:"deployment_id"`
-	AdvisoryID   string `json:"advisory_id"`
-	OpenedDay    int    `json:"opened_day"`
-	FixBy        int    `json:"fix_by"`
+	DeploymentID  string `json:"deployment_id"`
+	AdvisoryID    string `json:"advisory_id"`
+	OpenedDay     int    `json:"opened_day"`
+	FixBy         int    `json:"fix_by"`
+	AcceptedUntil *int   `json:"accepted_until"`
 }
 
 type request struct {

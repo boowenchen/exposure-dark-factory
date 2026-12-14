@@ -59,13 +59,14 @@ type entry struct {
 
 // walkList is the list of §14 with the stage-2 changes: each open exposure on a deployment
 // whose windows include the day and that is not frozen, which some released, unyanked
-// version newer than the running one would close; by weight on the day, highest first, then
+// version newer than the running one would close, and (stage 4) that is not accepted on the
+// day; by weight on the day, highest first, then
 // deployment_id, then advisory_id.
 func walkList(in *Input, tg map[Pkg][]Version) []entry {
 	var list []entry
 	for _, e := range in.Exposures {
 		d, a := in.Deployments[e.DeploymentID], in.Advisories[e.AdvisoryID]
-		if d == nil || a == nil || !d.Plannable(in.Day) {
+		if d == nil || a == nil || !d.Plannable(in.Day) || e.Accepted(in.Day) {
 			continue
 		}
 		running, ok := d.Packages[a.Pkg]
@@ -160,7 +161,8 @@ func (s *pstate) complete(list []entry) {
 	}
 }
 
-// Baseline is the stage-3 starting policy exactly (see complete), on top of the stage-2
+// Baseline is the stage-4 starting policy: the stage-3 one exactly (see complete), with
+// every open exposure accepted on the plan's day left off the list; on top of the stage-2
 // one: packages in their ecosystems, slots counted as in "Plans", frozen deployments and
 // yanked releases left out. Upgrades come in the order they were added; a set's upgrades in
 // package order.

@@ -136,6 +136,7 @@ func reqInput(r *rand.Rand) *Input {
 		in.Advisories[a.ID] = a
 	}
 	exposures(in)
+	accept(in, r)
 	return in
 }
 
@@ -213,7 +214,8 @@ func bruteRule4(in *Input, ups []Upgrade) bool {
 				}
 				for _, u := range extra {
 					for _, a := range in.Advisories {
-						if a.Pkg == u.Pkg && a.Covers(d.Packages[u.Pkg]) && !a.Covers(u.Version) {
+						if a.Pkg == u.Pkg && a.Covers(d.Packages[u.Pkg]) && !a.Covers(u.Version) &&
+							!acceptedPair(in, id, a.ID) {
 							return true
 						}
 					}

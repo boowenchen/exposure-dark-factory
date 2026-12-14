@@ -32,12 +32,17 @@ func gap(d *Deployment, day int) int {
 }
 
 // deferCost is the expected loss an exposure adds while it stays open from day through
-// day+g-1 (spec §11), counting the chance that an unflagged advisory gets exploited.
-func deferCost(crit int, a *Advisory, fixBy, day, g int, p Params) float64 {
+// day+g-1 (spec §11), counting the chance that an unflagged advisory gets exploited. Days up
+// to acceptedUntil (stage 4: an accepted exposure weighs 0) cost nothing; pass day-1 when
+// the exposure is not accepted.
+func deferCost(crit int, a *Advisory, fixBy, day, g, acceptedUntil int, p Params) float64 {
 	base := float64(crit) * float64(a.Severity)
 	exploited := a.ExploitedDay != nil && *a.ExploitedDay <= day
 	total := 0.0
 	for t := day; t < day+g; t++ {
+		if t <= acceptedUntil {
+			continue
+		}
 		f := 1.0
 		if exploited {
 			f = 10
@@ -144,7 +149,11 @@ func pairs(in *Input, p Params) []*pairState {
 				a := in.Advisories[e.AdvisoryID]
 				if !a.Covers(v) {
 					closes = true
-					val += deferCost(d.Criticality, a, e.FixBy, in.Day, g, p)
+					until := in.Day - 1
+					if e.Accepted(in.Day) {
+						until = *e.AcceptedUntil
+					}
+					val += deferCost(d.Criticality, a, e.FixBy, in.Day, g, until, p)
 				}
 			}
 			if !closes {
@@ -152,7 +161,8 @@ func pairs(in *Input, p Params) []*pairState {
 			}
 			for _, a := range byPkg[k.pkg] {
 				if !openIDs[a.ID] && a.Covers(v) && !a.Covers(running) {
-					val -= deferCost(d.Criticality, a, in.Day+band(a.Severity), in.Day, g, p)
+					val -= deferCost(d.Criticality, a, in.Day+band(a.Severity), in.Day, g,
+						in.Day-1, p)
 				}
 			}
 			ps.opts = append(ps.opts, option{v, val})

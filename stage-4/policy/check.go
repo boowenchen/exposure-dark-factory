@@ -58,7 +58,12 @@ func Check(in *Input, ups []Upgrade) error {
 		}
 		done[p] = true
 	}
+	type exp struct{ dep, adv string }
+	accepted := map[exp]bool{}
 	for _, e := range in.Exposures {
+		if e.Accepted(in.Day) {
+			accepted[exp{e.DeploymentID, e.AdvisoryID}] = true
+		}
 		d, a := in.Deployments[e.DeploymentID], in.Advisories[e.AdvisoryID]
 		if d == nil || a == nil {
 			return fmt.Errorf("exposure %s/%s names an unknown id", e.DeploymentID, e.AdvisoryID)
@@ -99,7 +104,8 @@ func Check(in *Input, ups []Upgrade) error {
 	// Rule 4 (stage 3): with a slot free, no set of upgrades of one deployment that rule 3
 	// lets join the plan together may close an open exposure. Open exposures are recomputed
 	// from rule 2; one on a package the plan already moves on that deployment cannot be in
-	// such a set.
+	// such a set. Stage 4: an exposure accepted on the plan's day does not count (taken
+	// from in.Exposures' AcceptedUntil).
 	byPkg := map[Pkg][]*Advisory{}
 	for _, a := range in.Advisories {
 		byPkg[a.Pkg] = append(byPkg[a.Pkg], a)
@@ -118,7 +124,7 @@ func Check(in *Input, ups []Upgrade) error {
 			}
 			running := d.Packages[pkg]
 			for _, a := range byPkg[pkg] {
-				if !a.Covers(running) {
+				if !a.Covers(running) || accepted[exp{id, a.ID}] {
 					continue
 				}
 				var closers []Version

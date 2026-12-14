@@ -36,10 +36,33 @@ func exposures(in *Input) {
 	for _, d := range in.Deployments {
 		for _, a := range in.Advisories {
 			if run, ok := d.Packages[a.Pkg]; ok && a.Covers(run) {
-				in.Exposures = append(in.Exposures, Exposure{d.ID, a.ID, 0, band(a.Severity)})
+				in.Exposures = append(in.Exposures, Exposure{DeploymentID: d.ID,
+					AdvisoryID: a.ID, FixBy: band(a.Severity)})
 			}
 		}
 	}
+}
+
+// accept marks about a third of in.Exposures accepted (stage 4), some covering in.Day and
+// some ending before it (which a service would not pass, but Accepted must ignore).
+func accept(in *Input, r *rand.Rand) {
+	for i := range in.Exposures {
+		if r.Intn(3) == 0 {
+			until := in.Day - 2 + r.Intn(40)
+			in.Exposures[i].AcceptedUntil = &until
+		}
+	}
+}
+
+// acceptedPair reports whether in.Exposures has (dep, adv) accepted on in.Day.
+func acceptedPair(in *Input, dep, adv string) bool {
+	for i := range in.Exposures {
+		e := &in.Exposures[i]
+		if e.DeploymentID == dep && e.AdvisoryID == adv && e.Accepted(in.Day) {
+			return true
+		}
+	}
+	return false
 }
 
 // The stage-2 spec's example: heron libz to 2.0 on d1-d3 is one slot, to 2.1 on d4 a second,
@@ -237,6 +260,7 @@ func randomInput(r *rand.Rand) *Input {
 		in.Advisories[a.ID] = a
 	}
 	exposures(in)
+	accept(in, r)
 	return in
 }
 
@@ -278,7 +302,8 @@ func TestCheckRule4BruteForce(t *testing.T) {
 		closable := false
 		for _, e := range in.Exposures {
 			d, a := in.Deployments[e.DeploymentID], in.Advisories[e.AdvisoryID]
-			if !d.Plannable(in.Day) || done[d.ID+"|"+a.Pkg.Ecosystem+"|"+a.Pkg.Name] {
+			if !d.Plannable(in.Day) || done[d.ID+"|"+a.Pkg.Ecosystem+"|"+a.Pkg.Name] ||
+				e.Accepted(in.Day) {
 				continue
 			}
 			for _, v := range tg[a.Pkg] {
@@ -290,5 +315,67 @@ func TestCheckRule4BruteForce(t *testing.T) {
 		if got := Check(in, ups) != nil; got != closable {
 			t.Fatalf("trial %d: check says violation=%v, brute force %v", trial, got, closable)
 		}
+	}
+}
+
+// Stage 4: an exposure accepted on the plan's day is left off the starting policy's list and
+// does not count for rule 4; one whose acceptance ended does.
+func TestAcceptedLeftOff(t *testing.T) {
+	in := &Input{Day: 10, Slots: 2, Deployments: map[string]*Deployment{
+		"d1": dep("d1", 3, map[Pkg]Version{plainLibz: 1}),
+		"d2": dep("d2", 3, map[Pkg]Version{plainLibz: 1})},
+		Advisories: map[string]*Advisory{"A1": {ID: "A1", Pkg: plainLibz,
+			Ranges: []Range{{vp(1), vp(3)}}, Severity: 30}},
+		Releases: map[Pkg][]Release{plainLibz: rels(1, 3)}}
+	exposures(in)
+	for i := range in.Exposures {
+		if in.Exposures[i].DeploymentID == "d1" {
+			until := 30
+			in.Exposures[i].AcceptedUntil = &until
+		}
+	}
+	for name, f := range map[string]func(*Input) []Upgrade{"plan": Plan, "baseline": Baseline} {
+		ups := f(in)
+		if fmt.Sprint(ups) != fmt.Sprint([]Upgrade{{"d2", plainLibz, 3}}) {
+			t.Errorf("%s: %v", name, ups)
+		}
+		if err := Check(in, ups); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := Check(in, []Upgrade{}); err == nil {
+		t.Error("Check accepted an empty plan while d2's exposure could close")
+	}
+	in.Day = 31 // the acceptance ended on day 30
+	if ups := Baseline(in); len(ups) != 2 {
+		t.Errorf("after the acceptance: %v", ups)
+	}
+	if err := Check(in, []Upgrade{{"d2", plainLibz, 3}}); err == nil {
+		t.Error("Check ignored an exposure whose acceptance ended")
+	}
+}
+
+// Plan values an accepted exposure only for the days after its acceptance: with one slot, an
+// exposure accepted through the next window loses to an unaccepted one of lower severity.
+func TestPlanDiscountsAccepted(t *testing.T) {
+	other := Pkg{Plain, "other"}
+	in := &Input{Day: 10, Slots: 1, Deployments: map[string]*Deployment{
+		"d1": dep("d1", 5, map[Pkg]Version{plainLibz: 1, other: 1})},
+		Advisories: map[string]*Advisory{
+			"A1": {ID: "A1", Pkg: plainLibz, Ranges: []Range{{vp(1), vp(3)}}, Severity: 95},
+			"A2": {ID: "A2", Pkg: other, Ranges: []Range{{vp(1), vp(3)}}, Severity: 20}},
+		Releases: map[Pkg][]Release{plainLibz: rels(1, 3), other: rels(1, 3)}}
+	exposures(in)
+	if ups := Plan(in); len(ups) != 1 || ups[0].Pkg != plainLibz {
+		t.Fatalf("unaccepted: %v", ups)
+	}
+	for i := range in.Exposures {
+		if in.Exposures[i].AdvisoryID == "A1" {
+			until := 40
+			in.Exposures[i].AcceptedUntil = &until
+		}
+	}
+	if ups := Plan(in); len(ups) != 1 || ups[0].Pkg != other {
+		t.Fatalf("accepted: %v", ups)
 	}
 }
