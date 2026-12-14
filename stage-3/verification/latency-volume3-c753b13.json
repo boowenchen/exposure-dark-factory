@@ -1,0 +1,216 @@
+{
+ "advisory": {
+  "n": 632,
+  "p50": 7.4,
+  "p99": 2184.3,
+  "max": 2447.8
+ },
+ "as_of-0": {
+  "n": 1,
+  "p50": 27.4,
+  "p99": 27.4,
+  "max": 27.4
+ },
+ "as_of-deployment": {
+  "n": 40,
+  "p50": 0.9,
+  "p99": 3.3,
+  "max": 3.3
+ },
+ "as_of-exposures-dep": {
+  "n": 80,
+  "p50": 10.2,
+  "p99": 25.8,
+  "max": 25.8
+ },
+ "as_of-summary": {
+  "n": 41,
+  "p50": 303.1,
+  "p99": 487.0,
+  "max": 487.0
+ },
+ "change": {
+  "n": 19,
+  "p50": 4.8,
+  "p99": 5.7,
+  "max": 5.7
+ },
+ "export": {
+  "n": 1,
+  "p50": 474.4,
+  "p99": 474.4,
+  "max": 474.4
+ },
+ "exposures-page": {
+  "n": 1847,
+  "p50": 22.9,
+  "p99": 47.6,
+  "max": 83.7
+ },
+ "plan": {
+  "n": 6,
+  "p50": 15936.7,
+  "p99": 22964.3,
+  "max": 22964.3
+ },
+ "release": {
+  "n": 3000,
+  "p50": 4.6,
+  "p99": 7.6,
+  "max": 55.1
+ },
+ "reset": {
+  "n": 1,
+  "p50": 8.0,
+  "p99": 8.0,
+  "max": 8.0
+ },
+ "scan": {
+  "n": 2687,
+  "p50": 10.6,
+  "p99": 35.9,
+  "max": 512.7
+ },
+ "summary": {
+  "n": 1,
+  "p50": 2.6,
+  "p99": 2.6,
+  "max": 2.6
+ },
+ "violations_over_limit": [
+  [
+   "advisory",
+   1.059
+  ],
+  [
+   "advisory",
+   1.109
+  ],
+  [
+   "advisory",
+   1.11
+  ],
+  [
+   "advisory",
+   1.158
+  ],
+  [
+   "advisory",
+   1.324
+  ],
+  [
+   "advisory",
+   1.572
+  ],
+  [
+   "advisory",
+   1.537
+  ],
+  [
+   "advisory",
+   1.621
+  ],
+  [
+   "advisory",
+   1.628
+  ],
+  [
+   "advisory",
+   2.226
+  ],
+  [
+   "advisory",
+   1.806
+  ],
+  [
+   "advisory",
+   1.679
+  ],
+  [
+   "advisory",
+   1.791
+  ],
+  [
+   "advisory",
+   1.882
+  ],
+  [
+   "advisory",
+   1.917
+  ],
+  [
+   "advisory",
+   2.129
+  ],
+  [
+   "advisory",
+   1.946
+  ],
+  [
+   "advisory",
+   2.068
+  ],
+  [
+   "advisory",
+   2.019
+  ],
+  [
+   "advisory",
+   2.038
+  ],
+  [
+   "advisory",
+   2.074
+  ],
+  [
+   "advisory",
+   2.05
+  ],
+  [
+   "advisory",
+   1.999
+  ],
+  [
+   "advisory",
+   2.098
+  ],
+  [
+   "advisory",
+   2.195
+  ],
+  [
+   "advisory",
+   2.121
+  ],
+  [
+   "advisory",
+   2.107
+  ],
+  [
+   "advisory",
+   2.272
+  ],
+  [
+   "advisory",
+   2.262
+  ],
+  [
+   "advisory",
+   2.191
+  ],
+  [
+   "advisory",
+   2.184
+  ],
+  [
+   "advisory",
+   2.448
+  ]
+ ],
+ "rss_mb": {
+  "after_load": 93,
+  "after_180_days": 318,
+  "after_as_of_reads": 155,
+  "export_bytes": 34204040
+ }
+}

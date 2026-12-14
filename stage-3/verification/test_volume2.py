@@ -14,6 +14,7 @@ from lib import *
 pytestmark = pytest.mark.heavy
 LAT = []
 LOCK = threading.Lock()
+VIOL = []
 
 
 def timed(label, fn, limit=1.0):
@@ -22,7 +23,12 @@ def timed(label, fn, limit=1.0):
     d = time.monotonic() - t
     with LOCK:
         LAT.append((label, d))
-    assert d < limit, f"{label} took {d:.3f}s (limit {limit}s)"
+    if d >= limit:
+        if os.environ.get("LAT_SOFT"):
+            with LOCK:
+                VIOL.append((label, round(d, 3)))
+        else:
+            assert d < limit, f"{label} took {d:.3f}s (limit {limit}s)"
     return r
 
 

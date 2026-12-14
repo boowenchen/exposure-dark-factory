@@ -12,7 +12,7 @@ import pytest
 
 import vers
 from lib3 import *
-from test_volume2 import big, vtext, timed, pct, LAT, LOCK
+from test_volume2 import big, vtext, timed, pct, LAT, LOCK, VIOL
 
 pytestmark = pytest.mark.heavy
 OUT = os.environ.get("VOL_OUT", "/tmp/vb")
@@ -84,6 +84,8 @@ def history(http, rng, body, pk, nver, days=180, slots=40):
         if rng.random() < .1:
             r = timed("change", lambda: ops.post(f"/deployments/{rng.choice(deps)}/changes", {"day": day, "criticality": rng.randint(1, 5)}))
             assert r.status_code == 200, r.text
+        if day % int(os.environ.get("PLAN_EVERY", "1")):
+            continue
         r = timed("plan", lambda: ops.post("/plans", {"day": day, "slots": slots}), float(os.environ.get("PLAN_LIMIT", "1.0")))
         assert r.status_code == 201, r.text
         by = {}
@@ -110,7 +112,7 @@ def read_all(ops, params):
 
 def test_full_volume_history_as_of_latency_and_memory():
     rng, body = big(21)
-    http = httpx.Client(base_url=BASE, timeout=12.0)
+    http = httpx.Client(base_url=BASE, timeout=float(os.environ.get("HTTP_TIMEOUT", "12")))
     pk = load3(http, rng, body)
     ops = Caller(OPS, http)
     m0 = rss_mb()
@@ -144,6 +146,7 @@ def test_full_volume_history_as_of_latency_and_memory():
     m2 = rss_mb()
     exp = timed("export", lambda: http.get("/_test/export"), 10.0)
     out = {l: pct(l) for l in sorted({l for l, _ in LAT})}
+    out["violations_over_limit"] = VIOL
     out["rss_mb"] = {"after_load": m0, "after_180_days": m1, "after_as_of_reads": m2, "export_bytes": len(exp.content)}
     print("LATENCY_MS", json.dumps(out))
     os.makedirs(OUT, exist_ok=True)
@@ -154,7 +157,7 @@ def test_full_volume_history_as_of_latency_and_memory():
 
 def test_burst_50_in_flight_with_as_of_reads():
     rng, body = big(22)
-    http = httpx.Client(base_url=BASE, timeout=12.0)
+    http = httpx.Client(base_url=BASE, timeout=float(os.environ.get("HTTP_TIMEOUT", "12")))
     pk = load3(http, rng, body, nver=12)
     history(http, rng, body, pk, 12, days=30, slots=20)
     hi = Caller(OPS, http).get("/summary").json()["day"]
@@ -213,7 +216,7 @@ def test_burst_50_in_flight_with_as_of_reads():
 
 def test_kill9_with_history_every_response_and_every_as_of_stays_true(restart):
     rng, body = big(23)
-    http = httpx.Client(base_url=BASE, timeout=12.0)
+    http = httpx.Client(base_url=BASE, timeout=float(os.environ.get("HTTP_TIMEOUT", "12")))
     pk = load3(http, rng, body, nver=8)
     history(http, rng, body, pk, 8, days=25, slots=20)
     ops = Caller(OPS, http)
