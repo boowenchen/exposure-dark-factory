@@ -10,9 +10,9 @@ import (
 // (s.undecided), never "no set exists". The node limits make the result deterministic;
 // PlanTime is a safety net sized so that it does not bind at the stated data volume.
 const (
-	SearchNodes = 20000
-	PlanNodes   = 400000
-	PlanTime    = 250 * time.Millisecond
+	SearchNodes = 5000
+	PlanNodes   = 150000
+	PlanTime    = 150 * time.Millisecond
 )
 
 // lreq is a requirement inside one deployment: q is the local index of the required
@@ -319,6 +319,10 @@ func (s *pstate) findSet(id string, pkg Pkg, closers []Version, minimal bool) (m
 	if _, ok := d.Packages[pkg]; !ok {
 		return nil, false
 	}
+	if s.nodes >= PlanNodes || time.Since(s.start) > PlanTime {
+		s.undecided = true
+		return nil, false
+	}
 	c := s.compile(id)
 	root := c.pos[pkg]
 	var roots []int
@@ -390,38 +394,44 @@ func (s *pstate) findSet(id string, pkg Pkg, closers []Version, minimal bool) (m
 	return set, true
 }
 
-// legalOne reports whether rule 3 lets one upgrade of deployment id join the plan, using
-// the compiled deployment: a value the viability filter dropped is never legal alone.
+// legalOne reports whether rule 3 lets one upgrade of deployment id join the plan. Only
+// requirements of p at v, and requirements on p, can break; the rest of the deployment's
+// state already passed rule 3.
 func (s *pstate) legalOne(id string, p Pkg, v Version) bool {
 	d := s.in.Deployments[id]
 	if d == nil || !d.Plannable(s.in.Day) || s.has(id, p) {
 		return false
 	}
 	run, ok := d.Packages[p]
-	if !ok || v <= run {
+	if !ok || v <= run || !s.isTarget(p, v) {
 		return false
 	}
 	if (!p.Shared() || !s.shared[slotKey{p, v}]) && s.used >= s.in.Slots {
 		return false
 	}
-	c := s.compile(id)
-	i := c.pos[p]
-	k := sort.Search(len(c.vers[i]), func(k int) bool { return k >= 1 && c.vers[i][k] >= v })
-	if k >= len(c.vers[i]) || c.vers[i][k] != v || !c.viable[i][k] {
-		return false
+	moved := s.moved[id]
+	at := func(q Pkg) (Version, bool) {
+		if w, ok := moved[q]; ok {
+			return w, true
+		}
+		w, ok := d.Packages[q]
+		return w, ok
 	}
-	// Only requirements of p at v, and requirements on p, can break.
-	for _, r := range c.req[i][k] {
-		if r.q < 0 {
+	for _, r := range s.ri[p][v] {
+		w, ok := at(r.Pkg)
+		if !ok || !r.Range.Contains(w) {
 			return false
 		}
-		if !r.r.Contains(c.vers[r.q][0]) {
-			return false
-		}
 	}
-	for _, h := range c.users[i] {
-		if r, has := c.on(h, 0, i); has && !r.Contains(v) {
-			return false
+	for _, h := range s.depPkgs(id) {
+		if h == p {
+			continue
+		}
+		hv, _ := at(h)
+		for _, r := range s.ri[h][hv] {
+			if r.Pkg == p && !r.Range.Contains(v) {
+				return false
+			}
 		}
 	}
 	return true

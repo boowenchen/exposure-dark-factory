@@ -51,3 +51,23 @@ per-endpoint timing: GET /exposures?as_of 0.906 s, GET /summary?as_of 0.626 s,
 POST /advisories 0.266 s, POST /scans 0.202 s, POST /plans 0.195 s. The reads of the past
 come close to the 1 s request limit at default size; they are the product's risk, reported
 to the Implementer.
+
+## Plan latency at the Verifier's full volume (DEFECT 2)
+
+`POLICY_VOLUME=1 go test -run VolumeTiming ./policy` (policy/volume_test.go) builds the
+Verifier's stress input in process: 300 deployments x 30 packages, 100 packages x 30
+versions, every release requiring 0-10 packages of its ecosystem with random ranges, 600
+advisories, slots 40. Run through /srv/df/ops/heavy, pinned to 2 CPUs, days 1-6.
+
+| Policy | Plan max | Baseline max | Check max | Search limits hit |
+|---|---|---|---|---|
+| a3be11c | 15.1 s | 1.1 s | 4 ms | Plan yes |
+| 3e9e759 (compiled search, limits) | 1.9 s | 1.1 s | 4 ms | yes |
+| ad5469b (+ failure cache, compiled legality) | 504 ms | 445 ms | 8 ms | yes |
+| this commit (direct single-upgrade check, per-deployment shared-slot stamp, limits 5k/150k nodes, 150 ms guard) | 199 ms | 153 ms | 10 ms | yes |
+
+At this load the search limits bind every day (random requirements make most sets
+infeasible, and proving it costs nodes); every plan still passes `Check` (rule 3, and
+rule 4 holds or is ErrUndecided; slots are full here, so rule 4 is not in play). On world_3
+the limits never bind: seed 101 standard gives the same losses as before (Plan 90,835,182,
+Baseline 216,365,506), 0 budget-hit days, 0 invalid, Plan max 11 ms, Baseline max 32 ms.

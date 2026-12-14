@@ -24,7 +24,9 @@ type pstate struct {
 	ups         []Upgrade
 	undecided   bool // some search hit a limit
 	comp        map[string]*dcomp
-	sharedCount map[Pkg]int // shared slots taken per package
+	sharedCount map[Pkg]int    // shared slots taken per package
+	depSharedN  map[string]int // shared slots taken on the packages each deployment runs
+	runners     map[Pkg][]string
 	nodes       int
 	start       time.Time
 }
@@ -32,7 +34,7 @@ type pstate struct {
 func newState(in *Input) *pstate {
 	return &pstate{in: in, tg: targets(in), ri: indexRequires(in), pkgs: map[string][]Pkg{},
 		moved: map[string]map[Pkg]Version{}, shared: map[slotKey]bool{}, start: time.Now(),
-		sharedCount: map[Pkg]int{}}
+		sharedCount: map[Pkg]int{}, depSharedN: map[string]int{}}
 }
 
 func (s *pstate) depPkgs(id string) []Pkg {
@@ -45,13 +47,7 @@ func (s *pstate) depPkgs(id string) []Pkg {
 }
 
 // depShared is the number of shared slots taken on the packages deployment id runs.
-func (s *pstate) depShared(id string) int {
-	n := 0
-	for _, p := range s.depPkgs(id) {
-		n += s.sharedCount[p]
-	}
-	return n
-}
+func (s *pstate) depShared(id string) int { return s.depSharedN[id] }
 
 func (s *pstate) has(id string, p Pkg) bool {
 	_, ok := s.moved[id][p]
@@ -133,6 +129,17 @@ func (s *pstate) add(id string, set map[Pkg]Version) {
 		if p.Shared() && !s.shared[slotKey{p, v}] {
 			s.shared[slotKey{p, v}] = true
 			s.sharedCount[p]++
+			if s.runners == nil {
+				s.runners = map[Pkg][]string{}
+				for did, dd := range s.in.Deployments {
+					for q := range dd.Packages {
+						s.runners[q] = append(s.runners[q], did)
+					}
+				}
+			}
+			for _, did := range s.runners[p] {
+				s.depSharedN[did]++
+			}
 		}
 		s.ups = append(s.ups, Upgrade{id, p, v})
 	}
