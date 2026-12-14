@@ -1572,31 +1572,36 @@ func parseAsOf(r *http.Request, highest, floor int) (*int, bool) {
 }
 
 func (a *app) deploymentAt(d *deployment, day int) *deployment {
-	view := *d
-	base, ok := a.s.InitialDeployments[d.ID]
-	if ok {
-		view.Criticality = base.Criticality
-		view.Windows = append([]int{}, base.Windows...)
-	} else {
-		view.Windows = append([]int{}, d.Windows...)
+	return a.deploymentViewsAt(day)[d.ID]
+}
+
+func (a *app) deploymentViewsAt(day int) map[string]*deployment {
+	views := make(map[string]*deployment, len(a.s.Deployments))
+	for id, d := range a.s.Deployments {
+		base, ok := a.s.InitialDeployments[id]
+		if !ok {
+			base = deploymentSnapshot{Criticality: d.Criticality, Windows: d.Windows}
+		}
+		views[id] = &deployment{ID: d.ID, TeamID: d.TeamID, Criticality: base.Criticality,
+			Windows: append([]int{}, base.Windows...), Packages: map[string]string{}}
 	}
-	view.Packages = map[string]string{}
-	var last *scanRecord
+	lastDay := make(map[string]int, len(views))
+	hasScan := make(map[string]bool, len(views))
 	for i := range a.s.Scans {
 		s := &a.s.Scans[i]
-		if s.DeploymentID == d.ID && s.Day <= day && (last == nil || s.Day >= last.Day) {
-			last = s
+		if s.Day <= day && (!hasScan[s.DeploymentID] || s.Day >= lastDay[s.DeploymentID]) {
+			if view := views[s.DeploymentID]; view != nil {
+				view.Packages = s.Packages
+				scanDay := s.Day
+				view.LastScan = &scanDay
+				lastDay[s.DeploymentID] = s.Day
+				hasScan[s.DeploymentID] = true
+			}
 		}
 	}
-	if last != nil {
-		view.Packages = clonePackages(last.Packages)
-		scanDay := last.Day
-		view.LastScan = &scanDay
-	} else {
-		view.LastScan = nil
-	}
 	for _, ch := range a.s.Changes {
-		if ch.DeploymentID != d.ID || ch.Day > day {
+		view := views[ch.DeploymentID]
+		if view == nil || ch.Day > day {
 			continue
 		}
 		if ch.Criticality != nil {
@@ -1606,7 +1611,7 @@ func (a *app) deploymentAt(d *deployment, day int) *deployment {
 			view.Windows = append([]int{}, (*ch.Windows)...)
 		}
 	}
-	return &view
+	return views
 }
 
 func (a *app) exposuresAt(day int) []exposure {
@@ -1744,6 +1749,10 @@ func (a *app) getExposures(w http.ResponseWriter, r *http.Request, c caller) {
 	out := make([]map[string]any, 0, len(rows))
 	viaCache := make(map[string]map[string][]string)
 	requirementsByPackage := make(map[string][]releaseRecord)
+	var deploymentViews map[string]*deployment
+	if asOf != nil {
+		deploymentViews = a.deploymentViewsAt(day)
+	}
 	for _, rel := range a.s.ReleaseRecords {
 		requirementsByPackage[rel.PackageKey] = append(requirementsByPackage[rel.PackageKey], rel)
 	}
@@ -1752,7 +1761,7 @@ func (a *app) getExposures(w http.ResponseWriter, r *http.Request, c caller) {
 		exploited := adv.Exploited != nil && (asOf == nil || *adv.Exploited <= day)
 		dep := a.s.Deployments[e.DeploymentID]
 		if asOf != nil {
-			dep = a.deploymentAt(dep, day)
+			dep = deploymentViews[e.DeploymentID]
 		}
 		pk := packageKey(ecosystemField(e.Ecosystem), e.Package)
 		paths, ok := viaCache[e.DeploymentID]
@@ -1776,9 +1785,11 @@ func (a *app) summary(w http.ResponseWriter, r *http.Request) {
 	}
 	day := a.s.Highest
 	rows := make([]exposure, 0, len(a.s.Exposures))
+	var deploymentViews map[string]*deployment
 	if asOf != nil {
 		day = *asOf
 		rows = a.exposuresAt(day)
+		deploymentViews = a.deploymentViewsAt(day)
 	} else {
 		for _, e := range a.s.Exposures {
 			rows = append(rows, e)
@@ -1789,7 +1800,7 @@ func (a *app) summary(w http.ResponseWriter, r *http.Request) {
 		adv := a.s.Advisories[e.AdvisoryID]
 		d := a.s.Deployments[e.DeploymentID]
 		if asOf != nil {
-			d = a.deploymentAt(d, day)
+			d = deploymentViews[e.DeploymentID]
 		}
 		if day > e.FixBy {
 			overdue++
