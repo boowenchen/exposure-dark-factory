@@ -61,7 +61,7 @@ def load(http, rng, body, nver=30):
         r = timed("advisory", lambda: feed.post("/advisories", b))
         assert r.status_code == 201, r.text
     for d in body["deployments"]:
-        run = [{"ecosystem": e, "package": p, "version": vtext(e, rng.randrange(20))} for e, p in rng.sample(pk, 30)]
+        run = [{"ecosystem": e, "package": p, "version": vtext(e, rng.randrange(min(20, nver)))} for e, p in rng.sample(pk, 30)]
         r = timed("scan", lambda: scan.post(f"/deployments/{d['deployment_id']}/scans", {"day": 0, "packages": run}))
         assert r.status_code == 200, r.text
     for d in body["deployments"]:
@@ -69,7 +69,7 @@ def load(http, rng, body, nver=30):
         r = timed("freeze", lambda: ops.post("/freezes", {"deployment_id": d["deployment_id"], "from": a, "until": a + 2, "day": 0}))
         assert r.status_code == 201, r.text
     for eco, p in rng.sample(pk, 60):
-        for v in rng.sample(range(20, nver), 3):
+        for v in rng.sample(range(nver // 2, nver), 3):
             r = timed("yank", lambda: feed.post("/yanks", {"ecosystem": eco, "package": p, "version": vtext(eco, v), "day": 0}))
             assert r.status_code == 200, r.text
     return pk
