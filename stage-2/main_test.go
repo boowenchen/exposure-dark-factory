@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -66,7 +67,7 @@ func TestWALReplayTruncatesIncompleteTailAndRestoresReplay(t *testing.T) {
 		t.Fatalf("recover torn WAL tail: %v", err)
 	}
 	t.Cleanup(func() { _ = a.close() })
-	if _, ok := a.s.Releases["libz"]["1.0.0"]; !ok {
+	if _, ok := a.s.Releases[packageKey("plain", "libz")]["1.0.0"]; !ok {
 		t.Fatal("acknowledged release missing after replay")
 	}
 	st, err := os.Stat(walPath)
@@ -118,8 +119,8 @@ func TestWALSnapshotCompactsAndReplaysFollowingRecords(t *testing.T) {
 		t.Fatalf("open compacted WAL: %v", err)
 	}
 	t.Cleanup(func() { _ = a.close() })
-	if len(a.s.Releases["libz"]) != 130 {
-		t.Fatalf("replayed %d releases, want 130", len(a.s.Releases["libz"]))
+	if len(a.s.Releases[packageKey("plain", "libz")]) != 130 {
+		t.Fatalf("replayed %d releases, want 130", len(a.s.Releases[packageKey("plain", "libz")]))
 	}
 	if _, ok := a.s.Idempotency["role:feed\x00k-130"]; !ok {
 		t.Fatal("idempotency record after snapshot was not recovered")
@@ -148,5 +149,115 @@ func TestCanonicalJSONPreservesArrayOrderAndValues(t *testing.T) {
 	}
 	if bytes.Equal(left, right) {
 		t.Fatalf("different array values canonicalized alike: %s", left)
+	}
+}
+
+func TestEcosystemRecordsYankPlanningAndFreeze(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[{"team_id":"team1","token":"teamtok"}],"deployments":[{"deployment_id":"dep1","team_id":"team1","criticality":3,"windows":[0,1]}],"feed_token":"feedtok","scanner_token":"scantok","ops_token":"opstok"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+	}
+	feed := http.Header{"Authorization": []string{"Bearer feedtok"}}
+	for i, v := range []string{"1.9", "2.0", "2.1"} {
+		h := feed.Clone()
+		h.Set("Idempotency-Key", fmt.Sprintf("rel-%d", i))
+		body := fmt.Sprintf(`{"ecosystem":"heron","package":"libz","version":%q,"day":0}`, v)
+		if got := requestApp(t, a, "POST", "/releases", h, body); got.Code != 201 {
+			t.Fatalf("release: %d %s", got.Code, got.Body.String())
+		}
+	}
+	badEco := feed.Clone()
+	badEco.Set("Idempotency-Key", "bad-eco")
+	if got := requestApp(t, a, "POST", "/releases", badEco, `{"ecosystem":null,"package":"x","version":"1.0.0","day":0}`); got.Code != 422 {
+		t.Fatalf("non-string ecosystem accepted: %d %s", got.Code, got.Body.String())
+	}
+	dup := feed.Clone()
+	dup.Set("Idempotency-Key", "rel-alias")
+	if got := requestApp(t, a, "POST", "/releases", dup, `{"ecosystem":"heron","package":"libz","version":"2.0.0","day":0}`); got.Code != 409 || !strings.Contains(got.Body.String(), "already_released") {
+		t.Fatalf("equivalent version was not a duplicate release: %d %s", got.Code, got.Body.String())
+	}
+	adv := `{"ecosystem":"heron","advisory_id":"A1","package":"libz","ranges":[{"introduced":"1.0","fixed":"2.0"}],"severity":75,"likelihood":200,"day":0}`
+	h := feed.Clone()
+	h.Set("Idempotency-Key", "adv-1")
+	if got := requestApp(t, a, "POST", "/advisories", h, adv); got.Code != 201 {
+		t.Fatalf("advisory: %d %s", got.Code, got.Body.String())
+	}
+	scan := `{"day":0,"packages":[{"ecosystem":"heron","package":"libz","version":"1.9"}]}`
+	sh := http.Header{"Authorization": []string{"Bearer scantok"}, "Idempotency-Key": []string{"scan-1"}}
+	if got := requestApp(t, a, "POST", "/deployments/dep1/scans", sh, `{"day":0,"packages":[{"ecosystem":7,"package":"libz","version":"1.9"}]}`); got.Code != 422 {
+		t.Fatalf("non-string scan ecosystem accepted: %d", got.Code)
+	}
+	if got := requestApp(t, a, "POST", "/deployments/dep1/scans", sh, scan); got.Code != 200 {
+		t.Fatalf("scan: %d %s", got.Code, got.Body.String())
+	}
+	ops := http.Header{"Authorization": []string{"Bearer opstok"}}
+	if got := requestApp(t, a, "GET", "/exposures?ecosystem=bad", ops, ""); got.Code != 422 {
+		t.Fatalf("bad ecosystem filter: %d", got.Code)
+	}
+	if got := requestApp(t, a, "GET", "/exposures?ecosystem=heron", ops, ""); got.Code != 200 || !strings.Contains(got.Body.String(), `"ecosystem":"heron"`) {
+		t.Fatalf("heron exposures: %d %s", got.Code, got.Body.String())
+	}
+	yank := `{"ecosystem":"heron","package":"libz","version":"2.0.0","day":0}`
+	yh := feed.Clone()
+	yh.Set("Idempotency-Key", "yank-1")
+	yr := requestApp(t, a, "POST", "/yanks", yh, yank)
+	if yr.Code != 200 || !strings.Contains(yr.Body.String(), `"version":"2.0"`) {
+		t.Fatalf("yank equivalent release: %d %s", yr.Code, yr.Body.String())
+	}
+	ph := http.Header{"Authorization": []string{"Bearer opstok"}, "Idempotency-Key": []string{"plan-1"}}
+	plan := requestApp(t, a, "POST", "/plans", ph, `{"day":0,"slots":1}`)
+	if plan.Code != 201 || !strings.Contains(plan.Body.String(), `"ecosystem":"heron"`) || !strings.Contains(plan.Body.String(), `"version":"2.1"`) {
+		t.Fatalf("plan skips yank and echoes release: %d %s", plan.Code, plan.Body.String())
+	}
+	fh := http.Header{"Authorization": []string{"Bearer teamtok"}, "Idempotency-Key": []string{"freeze-1"}}
+	fr := requestApp(t, a, "POST", "/freezes", fh, `{"deployment_id":"dep1","from":1,"until":1,"day":1}`)
+	if fr.Code != 201 {
+		t.Fatalf("freeze: %d %s", fr.Code, fr.Body.String())
+	}
+	ph.Set("Idempotency-Key", "plan-2")
+	frozen := requestApp(t, a, "POST", "/plans", ph, `{"day":1,"slots":1}`)
+	if frozen.Code != 201 || strings.Contains(frozen.Body.String(), `"deployment_id":"dep1"`) {
+		t.Fatalf("frozen plan: %d %s", frozen.Code, frozen.Body.String())
+	}
+	exported := requestApp(t, a, "GET", "/_test/export", nil, "")
+	if exported.Code != 200 {
+		t.Fatalf("export: %d %s", exported.Code, exported.Body.String())
+	}
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset before import: %d", got.Code)
+	}
+	if got := requestApp(t, a, "POST", "/_test/import", nil, exported.Body.String()); got.Code != 204 {
+		t.Fatalf("import: %d %s", got.Code, got.Body.String())
+	}
+	replayHeader := feed.Clone()
+	replayHeader.Set("Idempotency-Key", "rel-0")
+	replay := requestApp(t, a, "POST", "/releases", replayHeader, `{"ecosystem":"heron","package":"libz","version":"1.9","day":0}`)
+	if replay.Code != 201 || !strings.Contains(replay.Body.String(), `"version":"1.9"`) {
+		t.Fatalf("imported request did not replay: %d %s", replay.Code, replay.Body.String())
+	}
+}
+
+func TestDashboardIsPublicSelfContainedAndHasRequiredSelectors(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	got := requestApp(t, a, "GET", "/dashboard", nil, "")
+	if got.Code != 200 || !strings.Contains(got.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("dashboard: %d %s", got.Code, got.Header().Get("Content-Type"))
+	}
+	for _, selector := range []string{"dashboard-token", "dashboard-open", "dashboard-refresh", "dashboard-error", "summary-day", "summary-open-exposures", "summary-overdue", "summary-exploited-open", "summary-risk", "exposures-ecosystem", "data-testid=\"exposures\"", "base='exposure-'+x.deployment_id+'/'+x.advisory_id", "x.ecosystem+' '+x.package"} {
+		if !strings.Contains(got.Body.String(), selector) {
+			t.Errorf("dashboard missing %q", selector)
+		}
+	}
+	if strings.Contains(got.Body.String(), "https://") || strings.Contains(got.Body.String(), "http://") {
+		t.Fatal("dashboard loads an external host")
 	}
 }

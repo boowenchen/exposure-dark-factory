@@ -3,6 +3,7 @@ bench/
 data/
 **/data/
 *.test
+**/*_test.go
 *.out
 coverage.*
 __pycache__/

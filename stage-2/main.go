@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"exposure/policy"
+	"exposure/version"
 )
 
 type caller struct {
@@ -35,6 +36,7 @@ type deployment struct {
 }
 type advisory struct {
 	ID         string         `json:"advisory_id"`
+	Ecosystem  string         `json:"ecosystem"`
 	Package    string         `json:"package"`
 	Ranges     []policy.Range `json:"-"`
 	RangeJSON  []rangeJSON    `json:"ranges"`
@@ -60,6 +62,7 @@ type rangeJSON struct {
 type exposure struct {
 	DeploymentID string `json:"deployment_id"`
 	AdvisoryID   string `json:"advisory_id"`
+	Ecosystem    string `json:"ecosystem"`
 	Package      string `json:"package"`
 	Version      string `json:"version"`
 	OpenedDay    int    `json:"opened_day"`
@@ -88,6 +91,8 @@ type storedState struct {
 	Ever            map[string]bool           `json:"ever_tokens"`
 	Deployments     map[string]*deployment    `json:"deployments"`
 	Releases        map[string]map[string]int `json:"releases"`
+	Yanks           map[string]bool           `json:"yanks"`
+	Freezes         []freezeRecord            `json:"freezes"`
 	Advisories      map[string]*advisory      `json:"advisories"`
 	Exposures       map[string]exposure       `json:"exposures"`
 	ExposureHistory []exposure                `json:"exposure_history"`
@@ -96,6 +101,12 @@ type storedState struct {
 	Highest         int                       `json:"highest_day"`
 	Plans           map[string]any            `json:"plans"`
 	Idempotency     map[string]idemRecord     `json:"idempotency"`
+}
+type freezeRecord struct {
+	DeploymentID string `json:"deployment_id"`
+	From         int    `json:"from"`
+	Until        int    `json:"until"`
+	Day          int    `json:"day"`
 }
 type app struct {
 	mu      sync.RWMutex
@@ -109,7 +120,24 @@ type app struct {
 }
 
 func emptyState() storedState {
-	return storedState{Teams: map[string]string{}, Tokens: map[string]caller{}, Ever: map[string]bool{}, Deployments: map[string]*deployment{}, Releases: map[string]map[string]int{}, Advisories: map[string]*advisory{}, Exposures: map[string]exposure{}, ExposureHistory: []exposure{}, Scans: []scanRecord{}, Changes: []changeRecord{}, Plans: map[string]any{}, Idempotency: map[string]idemRecord{}}
+	return storedState{Teams: map[string]string{}, Tokens: map[string]caller{}, Ever: map[string]bool{}, Deployments: map[string]*deployment{}, Releases: map[string]map[string]int{}, Yanks: map[string]bool{}, Freezes: []freezeRecord{}, Advisories: map[string]*advisory{}, Exposures: map[string]exposure{}, ExposureHistory: []exposure{}, Scans: []scanRecord{}, Changes: []changeRecord{}, Plans: map[string]any{}, Idempotency: map[string]idemRecord{}}
+}
+
+func packageKey(ecosystem, name string) string { return ecosystem + "/" + name }
+func splitPackageKey(key string) (string, string, bool) {
+	i := strings.IndexByte(key, '/')
+	if i < 0 {
+		return "plain", key, validPkg(key)
+	}
+	e, p := key[:i], key[i+1:]
+	return e, p, version.ValidEcosystem(version.Ecosystem(e)) && validPkg(p)
+}
+func yankedKey(pkg, text string) string { return pkg + "\x00" + text }
+func ecosystemField(v string) string {
+	if v == "" {
+		return "plain"
+	}
+	return v
 }
 func main() {
 	port := os.Getenv("PORT")
@@ -146,6 +174,12 @@ func (s storedState) withDefaults() storedState {
 	}
 	if s.Releases == nil {
 		s.Releases = d.Releases
+	}
+	if s.Yanks == nil {
+		s.Yanks = d.Yanks
+	}
+	if s.Freezes == nil {
+		s.Freezes = d.Freezes
 	}
 	if s.Advisories == nil {
 		s.Advisories = d.Advisories
@@ -250,6 +284,10 @@ func fail(w http.ResponseWriter, status int, code string) {
 	writeError(w, status, code, strings.ReplaceAll(code, "_", " "))
 }
 func (a *app) route(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/dashboard" {
+		serveDashboard(w)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/_test/") {
 		a.testRoute(w, r)
 		return
@@ -324,6 +362,10 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 		a.change(w, body, ids[0])
 	case "plan":
 		a.plan(w, body)
+	case "yank":
+		a.yank(w, body)
+	case "freeze":
+		a.freeze(w, body, c)
 	case "token":
 		a.token(w, body)
 	case "getadvisory":
@@ -371,10 +413,16 @@ func validPayload(typ string, b []byte) bool {
 	switch typ {
 	case "release":
 		var x releaseBody
-		return required("package", "version", "day") && decode(b, &x) == nil && validPkg(x.Package) && validVersion(x.Version) && x.Day >= 0
+		return optionalStringField(fields, "ecosystem") && required("package", "version", "day") && decode(b, &x) == nil && validPkg(x.Package) && version.ValidEcosystem(version.Ecosystem(ecosystemField(x.Ecosystem))) && validVersionFor(ecosystemField(x.Ecosystem), x.Version) && x.Day >= 0
+	case "yank":
+		var x releaseBody
+		return optionalStringField(fields, "ecosystem") && required("package", "version", "day") && decode(b, &x) == nil && validPkg(x.Package) && version.ValidEcosystem(version.Ecosystem(ecosystemField(x.Ecosystem))) && validVersionFor(ecosystemField(x.Ecosystem), x.Version) && x.Day >= 0
+	case "freeze":
+		var x freezeBody
+		return required("deployment_id", "from", "until", "day") && decode(b, &x) == nil && validID(x.DeploymentID) && x.Day >= 0 && x.From >= x.Day && x.Until >= x.From
 	case "advisory":
 		var x advisoryBody
-		if !required("advisory_id", "package", "ranges", "severity", "likelihood", "day") || decode(b, &x) != nil || !validID(x.ID) || !validPkg(x.Package) || len(x.Ranges) < 1 || len(x.Ranges) > 10 || x.Severity < 0 || x.Severity > 100 || x.Likelihood < 0 || x.Likelihood > 1000 || x.Day < 0 {
+		if !optionalStringField(fields, "ecosystem") || !required("advisory_id", "package", "ranges", "severity", "likelihood", "day") || decode(b, &x) != nil || !validID(x.ID) || !validPkg(x.Package) || !version.ValidEcosystem(version.Ecosystem(ecosystemField(x.Ecosystem))) || len(x.Ranges) < 1 || len(x.Ranges) > 10 || x.Severity < 0 || x.Severity > 100 || x.Likelihood < 0 || x.Likelihood > 1000 || x.Day < 0 {
 			return false
 		}
 		if !rangeObjectsValid(b) {
@@ -383,15 +431,14 @@ func validPayload(typ string, b []byte) bool {
 		for _, rg := range x.Ranges {
 			for _, s := range []*string{rg.Introduced, rg.Fixed} {
 				if s != nil {
-					if _, ok := policy.ParseVersion(*s); !ok {
+					if !validVersionFor(ecosystemField(x.Ecosystem), *s) {
 						return false
 					}
 				}
 			}
 			if rg.Introduced != nil && rg.Fixed != nil {
-				lo, _ := policy.ParseVersion(*rg.Introduced)
-				hi, _ := policy.ParseVersion(*rg.Fixed)
-				if !lo.Less(hi) {
+				cmp, _ := version.Compare(version.Ecosystem(ecosystemField(x.Ecosystem)), *rg.Introduced, *rg.Fixed)
+				if cmp >= 0 {
 					return false
 				}
 			}
@@ -402,15 +449,16 @@ func validPayload(typ string, b []byte) bool {
 		return required("day") && decode(b, &x) == nil && x.Day >= 0
 	case "scan":
 		var x scanBody
-		if !required("day", "packages") || decode(b, &x) != nil || x.Day < 0 || x.Packages == nil {
+		if !required("day", "packages") || !packageEcosystemsAreStrings(fields["packages"]) || decode(b, &x) != nil || x.Day < 0 || x.Packages == nil {
 			return false
 		}
 		seen := map[string]bool{}
 		for _, p := range x.Packages {
-			if !validPkg(p.Package) || !validVersion(p.Version) || seen[p.Package] {
+			e := ecosystemField(p.Ecosystem)
+			if !validPkg(p.Package) || !version.ValidEcosystem(version.Ecosystem(e)) || !validVersionFor(e, p.Version) || seen[packageKey(e, p.Package)] {
 				return false
 			}
-			seen[p.Package] = true
+			seen[packageKey(e, p.Package)] = true
 		}
 		return true
 	case "change":
@@ -458,6 +506,30 @@ func fieldNull(m map[string]json.RawMessage, k string) bool {
 	return ok && bytes.Equal(bytes.TrimSpace(v), []byte("null"))
 }
 func hasField(m map[string]json.RawMessage, k string) bool { _, ok := m[k]; return ok }
+func optionalStringField(m map[string]json.RawMessage, k string) bool {
+	raw, ok := m[k]
+	if !ok {
+		return true
+	}
+	if len(bytes.TrimSpace(raw)) == 0 || bytes.TrimSpace(raw)[0] != '"' {
+		return false
+	}
+	var value string
+	return json.Unmarshal(raw, &value) == nil
+}
+func packageEcosystemsAreStrings(raw json.RawMessage) bool {
+	var rows []json.RawMessage
+	if json.Unmarshal(raw, &rows) != nil {
+		return false
+	}
+	for _, row := range rows {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(row, &fields) != nil || fields == nil || !optionalStringField(fields, "ecosystem") {
+			return false
+		}
+	}
+	return true
+}
 func rangeObjectsValid(body []byte) bool {
 	var top map[string]json.RawMessage
 	if json.Unmarshal(body, &top) != nil {
@@ -500,6 +572,12 @@ func classify(method, path string) (string, []string, map[string]bool, bool) {
 	}
 	if method == "POST" && path == "/plans" {
 		return "plan", nil, allow("ops"), true
+	}
+	if method == "POST" && path == "/yanks" {
+		return "yank", nil, allow("feed"), true
+	}
+	if method == "POST" && path == "/freezes" {
+		return "freeze", nil, allow("ops", "team"), true
 	}
 	if method == "GET" && path == "/summary" {
 		return "summary", nil, allow("ops"), true
@@ -669,7 +747,106 @@ func (a *app) importState(w http.ResponseWriter, r *http.Request) {
 	a.s = next
 	w.WriteHeader(204)
 }
+
+func normalizeStateEcosystems(s *storedState) bool {
+	if s.Yanks == nil {
+		s.Yanks = map[string]bool{}
+	}
+	if s.Freezes == nil {
+		s.Freezes = []freezeRecord{}
+	}
+	convert := func(src map[string]string) (map[string]string, bool) {
+		dst := map[string]string{}
+		for k, v := range src {
+			eco, name, ok := splitPackageKey(k)
+			if !ok {
+				return nil, false
+			}
+			nk := packageKey(eco, name)
+			if _, exists := dst[nk]; exists {
+				return nil, false
+			}
+			dst[nk] = v
+		}
+		return dst, true
+	}
+	for _, d := range s.Deployments {
+		if d == nil {
+			return false
+		}
+		m, ok := convert(d.Packages)
+		if !ok {
+			return false
+		}
+		d.Packages = m
+	}
+	for i := range s.Scans {
+		m, ok := convert(s.Scans[i].Packages)
+		if !ok {
+			return false
+		}
+		s.Scans[i].Packages = m
+	}
+	rels := map[string]map[string]int{}
+	for k, vs := range s.Releases {
+		eco, name, ok := splitPackageKey(k)
+		if !ok {
+			return false
+		}
+		nk := packageKey(eco, name)
+		if rels[nk] != nil {
+			return false
+		}
+		rels[nk] = vs
+	}
+	s.Releases = rels
+	for _, a := range s.Advisories {
+		if a == nil {
+			return false
+		}
+		a.Ecosystem = ecosystemField(a.Ecosystem)
+	}
+	for k, e := range s.Exposures {
+		e.Ecosystem = ecosystemField(e.Ecosystem)
+		s.Exposures[k] = e
+	}
+	for i := range s.ExposureHistory {
+		s.ExposureHistory[i].Ecosystem = ecosystemField(s.ExposureHistory[i].Ecosystem)
+	}
+	for k, v := range s.Yanks {
+		parts := strings.SplitN(k, "\x00", 2)
+		if len(parts) != 2 {
+			return false
+		}
+		eco, name, ok := splitPackageKey(parts[0])
+		if !ok || !has(s.Releases[packageKey(eco, name)], parts[1]) || !v {
+			return false
+		}
+	}
+	for _, f := range s.Freezes {
+		if !validID(f.DeploymentID) || s.Deployments[f.DeploymentID] == nil || f.Day < 0 || f.Day > s.Highest || f.From < f.Day || f.Until < f.From {
+			return false
+		}
+	}
+	return true
+}
+func releasedEquivalent(s *storedState, pkg, text string) bool {
+	eco, _, ok := splitPackageKey(pkg)
+	if !ok {
+		return false
+	}
+	for v := range s.Releases[pkg] {
+		if c, err := version.Compare(version.Ecosystem(eco), v, text); err == nil && c == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func validState(s *storedState) bool {
+	if !normalizeStateEcosystems(s) {
+		return false
+	}
 	if s.Teams == nil || s.Tokens == nil || s.Ever == nil || s.Deployments == nil || s.Releases == nil || s.Advisories == nil || s.Exposures == nil || s.ExposureHistory == nil || s.Scans == nil || s.Changes == nil || s.Plans == nil || s.Idempotency == nil || s.Highest < 0 {
 		return false
 	}
@@ -700,11 +877,21 @@ func validState(s *storedState) bool {
 		}
 	}
 	for pkg, versions := range s.Releases {
-		if !validPkg(pkg) || versions == nil {
+		eco, _, ok := splitPackageKey(pkg)
+		if !ok || versions == nil {
 			return false
 		}
+		texts := make([]string, 0, len(versions))
 		for v, d := range versions {
-			if !validVersion(v) || d < 0 || d > s.Highest {
+			if !validVersionFor(eco, v) || d < 0 || d > s.Highest {
+				return false
+			}
+			texts = append(texts, v)
+		}
+		sort.Slice(texts, func(i, j int) bool { c, _ := version.Compare(version.Ecosystem(eco), texts[i], texts[j]); return c < 0 })
+		for i := 1; i < len(texts); i++ {
+			c, _ := version.Compare(version.Ecosystem(eco), texts[i-1], texts[i])
+			if c == 0 {
 				return false
 			}
 		}
@@ -717,36 +904,28 @@ func validState(s *storedState) bool {
 			return false
 		}
 		for p, v := range d.Packages {
-			if !validPkg(p) || !validVersion(v) || !has(s.Releases[p], v) {
+			eco, name, ok := splitPackageKey(p)
+			if !ok || !validVersionFor(eco, v) || !releasedEquivalent(s, packageKey(eco, name), v) {
 				return false
 			}
 		}
 	}
 	for id, adv := range s.Advisories {
-		if adv == nil || id != adv.ID || !validID(id) || !validPkg(adv.Package) || adv.Severity < 0 || adv.Severity > 100 || adv.Likelihood < 0 || adv.Likelihood > 1000 || adv.Day < 0 || adv.Day > s.Highest || len(adv.RangeJSON) < 1 || len(adv.RangeJSON) > 10 {
+		if adv == nil || id != adv.ID || !validID(id) || !validPkg(adv.Package) || !version.ValidEcosystem(version.Ecosystem(ecosystemField(adv.Ecosystem))) || adv.Severity < 0 || adv.Severity > 100 || adv.Likelihood < 0 || adv.Likelihood > 1000 || adv.Day < 0 || adv.Day > s.Highest || len(adv.RangeJSON) < 1 || len(adv.RangeJSON) > 10 {
 			return false
 		}
-		adv.Ranges = nil
 		for _, r := range adv.RangeJSON {
-			pr := policy.Range{}
-			if r.Introduced != nil {
-				v, ok := policy.ParseVersion(*r.Introduced)
-				if !ok {
+			for _, v := range []*string{r.Introduced, r.Fixed} {
+				if v != nil && !validVersionFor(ecosystemField(adv.Ecosystem), *v) {
 					return false
 				}
-				pr.Introduced = &v
 			}
-			if r.Fixed != nil {
-				v, ok := policy.ParseVersion(*r.Fixed)
-				if !ok {
+			if r.Introduced != nil && r.Fixed != nil {
+				c, _ := version.Compare(version.Ecosystem(ecosystemField(adv.Ecosystem)), *r.Introduced, *r.Fixed)
+				if c >= 0 {
 					return false
 				}
-				pr.Fixed = &v
 			}
-			if pr.Introduced != nil && pr.Fixed != nil && !pr.Introduced.Less(*pr.Fixed) {
-				return false
-			}
-			adv.Ranges = append(adv.Ranges, pr)
 		}
 		if adv.Exploited != nil && (*adv.Exploited < adv.Day || *adv.Exploited > s.Highest) {
 			return false
@@ -755,7 +934,7 @@ func validState(s *storedState) bool {
 	for key, e := range s.Exposures {
 		d := s.Deployments[e.DeploymentID]
 		adv := s.Advisories[e.AdvisoryID]
-		if key != e.DeploymentID+"/"+e.AdvisoryID || d == nil || adv == nil || e.ClosedDay != nil || e.Package != adv.Package || e.OpenedDay < 0 || e.OpenedDay > s.Highest || !has(s.Releases[e.Package], e.Version) {
+		if key != e.DeploymentID+"/"+e.AdvisoryID || d == nil || adv == nil || e.ClosedDay != nil || e.Package != adv.Package || ecosystemField(e.Ecosystem) != ecosystemField(adv.Ecosystem) || e.OpenedDay < 0 || e.OpenedDay > s.Highest || !releasedEquivalent(s, packageKey(ecosystemField(e.Ecosystem), e.Package), e.Version) {
 			return false
 		}
 		delay := 30
@@ -769,8 +948,8 @@ func validState(s *storedState) bool {
 		if e.FixBy != e.OpenedDay+delay {
 			return false
 		}
-		v, _ := policy.ParseVersion(d.Packages[e.Package])
-		if d.Packages[e.Package] == "" || !adv.Covers(v) {
+		cur := d.Packages[packageKey(ecosystemField(adv.Ecosystem), adv.Package)]
+		if cur == "" || !containsVersion(adv, cur) {
 			return false
 		}
 	}
@@ -778,7 +957,7 @@ func validState(s *storedState) bool {
 	for _, e := range s.ExposureHistory {
 		d := s.Deployments[e.DeploymentID]
 		adv := s.Advisories[e.AdvisoryID]
-		if d == nil || adv == nil || e.Package != adv.Package || e.OpenedDay < 0 || e.OpenedDay > s.Highest || !has(s.Releases[e.Package], e.Version) {
+		if d == nil || adv == nil || e.Package != adv.Package || ecosystemField(e.Ecosystem) != ecosystemField(adv.Ecosystem) || e.OpenedDay < 0 || e.OpenedDay > s.Highest || !releasedEquivalent(s, packageKey(ecosystemField(e.Ecosystem), e.Package), e.Version) {
 			return false
 		}
 		delay := 30
@@ -816,7 +995,8 @@ func validState(s *storedState) bool {
 			return false
 		}
 		for p, v := range scan.Packages {
-			if !validPkg(p) || !validVersion(v) || !has(s.Releases[p], v) {
+			eco, name, ok := splitPackageKey(p)
+			if !ok || !validVersionFor(eco, v) || !releasedEquivalent(s, packageKey(eco, name), v) {
 				return false
 			}
 		}
@@ -847,20 +1027,37 @@ func validState(s *storedState) bool {
 				Slots    *int `json:"slots"`
 				Upgrades []struct {
 					DeploymentID string `json:"deployment_id"`
+					Ecosystem    string `json:"ecosystem"`
 					Package      string `json:"package"`
 					Version      string `json:"version"`
 				} `json:"upgrades"`
 			} `json:"plan"`
 		}
-		if decode(blob, &planDoc) != nil || planDoc.Plan == nil || planDoc.Plan.Day == nil || planDoc.Plan.Slots == nil || planDoc.Plan.Upgrades == nil || *planDoc.Plan.Day != n || *planDoc.Plan.Slots < 0 || *planDoc.Plan.Slots > 1000 || len(planDoc.Plan.Upgrades) > *planDoc.Plan.Slots {
+		if decode(blob, &planDoc) != nil || planDoc.Plan == nil || planDoc.Plan.Day == nil || planDoc.Plan.Slots == nil || planDoc.Plan.Upgrades == nil || *planDoc.Plan.Day != n || *planDoc.Plan.Slots < 0 || *planDoc.Plan.Slots > 1000 {
 			return false
 		}
 		seen := map[string]bool{}
+		sharedSlots := map[string]bool{}
+		usedSlots := 0
 		for _, u := range planDoc.Plan.Upgrades {
-			if s.Deployments[u.DeploymentID] == nil || !validPkg(u.Package) || !validVersion(u.Version) || !has(s.Releases[u.Package], u.Version) || s.Releases[u.Package][u.Version] > n || seen[u.DeploymentID+"/"+u.Package] {
+			eco := ecosystemField(u.Ecosystem)
+			pk := packageKey(eco, u.Package)
+			if s.Deployments[u.DeploymentID] == nil || !validPkg(u.Package) || !version.ValidEcosystem(version.Ecosystem(eco)) || !validVersionFor(eco, u.Version) || !releasedEquivalent(s, pk, u.Version) || s.Releases[pk][u.Version] > n || seen[u.DeploymentID+"/"+pk] {
 				return false
 			}
-			seen[u.DeploymentID+"/"+u.Package] = true
+			seen[u.DeploymentID+"/"+pk] = true
+			if eco == "plain" {
+				usedSlots++
+			} else {
+				sk := pk + "\x00" + u.Version
+				if !sharedSlots[sk] {
+					sharedSlots[sk] = true
+					usedSlots++
+				}
+			}
+		}
+		if usedSlots > *planDoc.Plan.Slots {
+			return false
 		}
 	}
 	for key, v := range s.Idempotency {
@@ -872,14 +1069,55 @@ func validState(s *storedState) bool {
 }
 
 type releaseBody struct {
-	Package string `json:"package"`
-	Version string `json:"version"`
-	Day     int    `json:"day"`
+	Ecosystem string `json:"ecosystem"`
+	Package   string `json:"package"`
+	Version   string `json:"version"`
+	Day       int    `json:"day"`
 }
 
-func (a *app) release(w http.ResponseWriter, r *http.Request, b []byte) {
+type freezeBody struct {
+	DeploymentID string `json:"deployment_id"`
+	From         int    `json:"from"`
+	Until        int    `json:"until"`
+	Day          int    `json:"day"`
+}
+
+func (a *app) yank(w http.ResponseWriter, b []byte) {
 	var x releaseBody
-	if decode(b, &x) != nil || !validPkg(x.Package) || !validVersion(x.Version) || x.Day < 0 {
+	if decode(b, &x) != nil {
+		fail(w, 422, "validation_failed")
+		return
+	}
+	e := ecosystemField(x.Ecosystem)
+	pkg := packageKey(e, x.Package)
+	if x.Day < a.s.Highest {
+		fail(w, 409, "stale_time")
+		return
+	}
+	var released string
+	for text := range a.s.Releases[pkg] {
+		if c, _ := version.Compare(version.Ecosystem(e), text, x.Version); c == 0 {
+			released = text
+			break
+		}
+	}
+	if released == "" {
+		fail(w, 409, "unknown_release")
+		return
+	}
+	key := yankedKey(pkg, released)
+	if a.s.Yanks[key] {
+		fail(w, 409, "already_yanked")
+		return
+	}
+	a.s.Yanks[key] = true
+	a.s.Highest = x.Day
+	writeJSON(w, 200, map[string]any{"yank": map[string]any{"ecosystem": e, "package": x.Package, "version": released, "day": a.s.Releases[pkg][released]}})
+}
+
+func (a *app) freeze(w http.ResponseWriter, b []byte, c caller) {
+	var x freezeBody
+	if decode(b, &x) != nil {
 		fail(w, 422, "validation_failed")
 		return
 	}
@@ -887,16 +1125,45 @@ func (a *app) release(w http.ResponseWriter, r *http.Request, b []byte) {
 		fail(w, 409, "stale_time")
 		return
 	}
-	if a.s.Releases[x.Package] != nil && has(a.s.Releases[x.Package], x.Version) {
-		fail(w, 409, "already_released")
+	d := a.s.Deployments[x.DeploymentID]
+	if d == nil || (c.Role == "team" && d.TeamID != c.TeamID) {
+		fail(w, 404, "not_found")
 		return
 	}
-	if a.s.Releases[x.Package] == nil {
-		a.s.Releases[x.Package] = map[string]int{}
-	}
-	a.s.Releases[x.Package][x.Version] = x.Day
+	f := freezeRecord{DeploymentID: x.DeploymentID, From: x.From, Until: x.Until, Day: x.Day}
+	a.s.Freezes = append(a.s.Freezes, f)
 	a.s.Highest = x.Day
-	writeJSON(w, 201, map[string]any{"release": map[string]any{"package": x.Package, "version": x.Version, "day": x.Day}})
+	writeJSON(w, 201, map[string]any{"freeze": f})
+}
+
+func (a *app) release(w http.ResponseWriter, r *http.Request, b []byte) {
+	var x releaseBody
+	if decode(b, &x) != nil {
+		fail(w, 422, "validation_failed")
+		return
+	}
+	e := ecosystemField(x.Ecosystem)
+	if !validPkg(x.Package) || !version.ValidEcosystem(version.Ecosystem(e)) || !validVersionFor(e, x.Version) || x.Day < 0 {
+		fail(w, 422, "validation_failed")
+		return
+	}
+	if x.Day < a.s.Highest {
+		fail(w, 409, "stale_time")
+		return
+	}
+	pkg := packageKey(e, x.Package)
+	for text := range a.s.Releases[pkg] {
+		if cmp, _ := version.Compare(version.Ecosystem(e), text, x.Version); cmp == 0 {
+			fail(w, 409, "already_released")
+			return
+		}
+	}
+	if a.s.Releases[pkg] == nil {
+		a.s.Releases[pkg] = map[string]int{}
+	}
+	a.s.Releases[pkg][x.Version] = x.Day
+	a.s.Highest = x.Day
+	writeJSON(w, 201, map[string]any{"release": map[string]any{"ecosystem": e, "package": x.Package, "version": x.Version, "day": x.Day}})
 }
 func clonePackages(src map[string]string) map[string]string {
 	dst := make(map[string]string, len(src))
@@ -906,10 +1173,30 @@ func clonePackages(src map[string]string) map[string]string {
 	return dst
 }
 func has(m map[string]int, k string) bool { _, ok := m[k]; return ok }
-func validVersion(s string) bool          { _, ok := policy.ParseVersion(s); return ok }
+func validVersion(s string) bool          { return validVersionFor("plain", s) }
+func validVersionFor(e, s string) bool    { return version.Validate(version.Ecosystem(e), s) == nil }
+func containsVersion(a *advisory, text string) bool {
+	e := version.Ecosystem(ecosystemField(a.Ecosystem))
+	for _, r := range a.RangeJSON {
+		loOK, hiOK := true, true
+		if r.Introduced != nil {
+			c, err := version.Compare(e, text, *r.Introduced)
+			loOK = err == nil && c >= 0
+		}
+		if r.Fixed != nil {
+			c, err := version.Compare(e, text, *r.Fixed)
+			hiOK = err == nil && c < 0
+		}
+		if loOK && hiOK {
+			return true
+		}
+	}
+	return false
+}
 
 type advisoryBody struct {
 	ID         string      `json:"advisory_id"`
+	Ecosystem  string      `json:"ecosystem"`
 	Package    string      `json:"package"`
 	Ranges     []rangeJSON `json:"ranges"`
 	Severity   int         `json:"severity"`
@@ -919,21 +1206,20 @@ type advisoryBody struct {
 
 func (a *app) createAdvisory(w http.ResponseWriter, b []byte) {
 	var x advisoryBody
-	if decode(b, &x) != nil || !validID(x.ID) || !validPkg(x.Package) || len(x.Ranges) < 1 || len(x.Ranges) > 10 || x.Severity < 0 || x.Severity > 100 || x.Likelihood < 0 || x.Likelihood > 1000 || x.Day < 0 {
+	if decode(b, &x) != nil || !validID(x.ID) || !validPkg(x.Package) || !version.ValidEcosystem(version.Ecosystem(ecosystemField(x.Ecosystem))) || len(x.Ranges) < 1 || len(x.Ranges) > 10 || x.Severity < 0 || x.Severity > 100 || x.Likelihood < 0 || x.Likelihood > 1000 || x.Day < 0 {
 		fail(w, 422, "validation_failed")
 		return
 	}
 	for _, rg := range x.Ranges {
 		for _, v := range []*string{rg.Introduced, rg.Fixed} {
-			if v != nil && !validVersion(*v) {
+			if v != nil && !validVersionFor(ecosystemField(x.Ecosystem), *v) {
 				fail(w, 422, "validation_failed")
 				return
 			}
 		}
 		if rg.Introduced != nil && rg.Fixed != nil {
-			lo, _ := policy.ParseVersion(*rg.Introduced)
-			hi, _ := policy.ParseVersion(*rg.Fixed)
-			if !lo.Less(hi) {
+			cmp, _ := version.Compare(version.Ecosystem(ecosystemField(x.Ecosystem)), *rg.Introduced, *rg.Fixed)
+			if cmp >= 0 {
 				fail(w, 422, "validation_failed")
 				return
 			}
@@ -947,19 +1233,7 @@ func (a *app) createAdvisory(w http.ResponseWriter, b []byte) {
 		fail(w, 409, "already_exists")
 		return
 	}
-	adv := &advisory{ID: x.ID, Package: x.Package, RangeJSON: x.Ranges, Severity: x.Severity, Likelihood: x.Likelihood, Day: x.Day}
-	for _, rg := range x.Ranges {
-		pr := policy.Range{}
-		if rg.Introduced != nil {
-			v, _ := policy.ParseVersion(*rg.Introduced)
-			pr.Introduced = &v
-		}
-		if rg.Fixed != nil {
-			v, _ := policy.ParseVersion(*rg.Fixed)
-			pr.Fixed = &v
-		}
-		adv.Ranges = append(adv.Ranges, pr)
-	}
+	adv := &advisory{ID: x.ID, Ecosystem: ecosystemField(x.Ecosystem), Package: x.Package, RangeJSON: x.Ranges, Severity: x.Severity, Likelihood: x.Likelihood, Day: x.Day}
 	a.s.Advisories[x.ID] = adv
 	for id := range a.s.Deployments {
 		a.reconcile(id, x.Day)
@@ -968,7 +1242,7 @@ func (a *app) createAdvisory(w http.ResponseWriter, b []byte) {
 	writeJSON(w, 201, map[string]any{"advisory": a.advisoryJSON(adv)})
 }
 func (a *app) advisoryJSON(v *advisory) map[string]any {
-	return map[string]any{"advisory_id": v.ID, "package": v.Package, "ranges": v.RangeJSON, "severity": v.Severity, "likelihood": v.Likelihood, "published_day": v.Day, "exploited_day": v.Exploited}
+	return map[string]any{"advisory_id": v.ID, "ecosystem": ecosystemField(v.Ecosystem), "package": v.Package, "ranges": v.RangeJSON, "severity": v.Severity, "likelihood": v.Likelihood, "published_day": v.Day, "exploited_day": v.Exploited}
 }
 
 type dayBody struct {
@@ -998,8 +1272,9 @@ func (a *app) exploit(w http.ResponseWriter, b []byte, id string) {
 type scanBody struct {
 	Day      int `json:"day"`
 	Packages []struct {
-		Package string `json:"package"`
-		Version string `json:"version"`
+		Ecosystem string `json:"ecosystem"`
+		Package   string `json:"package"`
+		Version   string `json:"version"`
 	} `json:"packages"`
 }
 
@@ -1011,18 +1286,28 @@ func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
 	}
 	next := map[string]string{}
 	for _, p := range x.Packages {
-		if !validPkg(p.Package) || !validVersion(p.Version) || next[p.Package] != "" {
+		e := ecosystemField(p.Ecosystem)
+		pk := packageKey(e, p.Package)
+		if !validPkg(p.Package) || !version.ValidEcosystem(version.Ecosystem(e)) || !validVersionFor(e, p.Version) || next[pk] != "" {
 			fail(w, 422, "validation_failed")
 			return
 		}
-		next[p.Package] = p.Version
+		next[pk] = p.Version
 	}
 	if x.Day < a.s.Highest {
 		fail(w, 409, "stale_time")
 		return
 	}
 	for p, v := range next {
-		if !has(a.s.Releases[p], v) {
+		e, _, _ := splitPackageKey(p)
+		known := false
+		for released := range a.s.Releases[p] {
+			if cmp, _ := version.Compare(version.Ecosystem(e), released, v); cmp == 0 {
+				known = true
+				break
+			}
+		}
+		if !known {
 			fail(w, 409, "unknown_release")
 			return
 		}
@@ -1040,8 +1325,8 @@ func (a *app) reconcile(dep string, day int) {
 	for k, e := range a.s.Exposures {
 		if e.DeploymentID == dep {
 			adv := a.s.Advisories[e.AdvisoryID]
-			v, _ := policy.ParseVersion(d.Packages[adv.Package])
-			if d.Packages[adv.Package] == "" || !adv.Covers(v) {
+			pk := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
+			if d.Packages[pk] == "" || !containsVersion(adv, d.Packages[pk]) {
 				closed := day
 				for i := len(a.s.ExposureHistory) - 1; i >= 0; i-- {
 					h := &a.s.ExposureHistory[i]
@@ -1052,7 +1337,7 @@ func (a *app) reconcile(dep string, day int) {
 				}
 				delete(a.s.Exposures, k)
 			} else {
-				e.Version = d.Packages[adv.Package]
+				e.Version = d.Packages[pk]
 				a.s.Exposures[k] = e
 				for i := len(a.s.ExposureHistory) - 1; i >= 0; i-- {
 					h := &a.s.ExposureHistory[i]
@@ -1065,9 +1350,9 @@ func (a *app) reconcile(dep string, day int) {
 		}
 	}
 	for aid, adv := range a.s.Advisories {
-		ver := d.Packages[adv.Package]
-		v, ok := policy.ParseVersion(ver)
-		if ok && adv.Day <= day && adv.Covers(v) {
+		pk := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
+		ver := d.Packages[pk]
+		if ver != "" && adv.Day <= day && containsVersion(adv, ver) {
 			key := dep + "/" + aid
 			if _, exists := a.s.Exposures[key]; !exists {
 				days := 30
@@ -1078,8 +1363,8 @@ func (a *app) reconcile(dep string, day int) {
 				} else if adv.Severity < 70 {
 					days = 90
 				}
-				a.s.Exposures[key] = exposure{DeploymentID: dep, AdvisoryID: aid, Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days}
-				a.s.ExposureHistory = append(a.s.ExposureHistory, exposure{DeploymentID: dep, AdvisoryID: aid, Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days})
+				a.s.Exposures[key] = exposure{DeploymentID: dep, AdvisoryID: aid, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days}
+				a.s.ExposureHistory = append(a.s.ExposureHistory, exposure{DeploymentID: dep, AdvisoryID: aid, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days})
 			}
 		}
 	}
@@ -1151,7 +1436,8 @@ func (a *app) deploymentJSON(d *deployment) map[string]any {
 	}
 	sort.Strings(keys)
 	for _, p := range keys {
-		pk = append(pk, map[string]string{"package": p, "version": d.Packages[p]})
+		eco, name, _ := splitPackageKey(p)
+		pk = append(pk, map[string]string{"ecosystem": eco, "package": name, "version": d.Packages[p]})
 	}
 	return map[string]any{"deployment_id": d.ID, "team_id": d.TeamID, "criticality": d.Criticality, "windows": d.Windows, "packages": pk, "last_scan_day": d.LastScan}
 }
@@ -1161,6 +1447,14 @@ func (a *app) getAdvisory(w http.ResponseWriter, id string) {
 
 func (a *app) getExposures(w http.ResponseWriter, r *http.Request, c caller) {
 	q := r.URL.Query()
+	ecosystemFilter := ""
+	if values, ok := q["ecosystem"]; ok {
+		if len(values) != 1 || !version.ValidEcosystem(version.Ecosystem(values[0])) {
+			fail(w, 422, "validation_failed")
+			return
+		}
+		ecosystemFilter = values[0]
+	}
 	limit := 100
 	if values, ok := q["limit"]; ok {
 		if len(values) != 1 || !regexp.MustCompile(`^[0-9]+$`).MatchString(values[0]) {
@@ -1200,6 +1494,9 @@ func (a *app) getExposures(w http.ResponseWriter, r *http.Request, c caller) {
 	}
 	rows := make([]exposure, 0, len(a.s.Exposures))
 	for _, e := range a.s.Exposures {
+		if ecosystemFilter != "" && ecosystemField(e.Ecosystem) != ecosystemFilter {
+			continue
+		}
 		d := a.s.Deployments[e.DeploymentID]
 		if depFilter != "" && e.DeploymentID != depFilter {
 			continue
@@ -1225,7 +1522,7 @@ func (a *app) getExposures(w http.ResponseWriter, r *http.Request, c caller) {
 	out := make([]map[string]any, 0, len(rows))
 	for _, e := range rows {
 		adv := a.s.Advisories[e.AdvisoryID]
-		out = append(out, map[string]any{"deployment_id": e.DeploymentID, "advisory_id": e.AdvisoryID, "package": e.Package, "version": e.Version, "opened_day": e.OpenedDay, "fix_by": e.FixBy, "exploited": adv.Exploited != nil, "overdue": a.s.Highest > e.FixBy})
+		out = append(out, map[string]any{"deployment_id": e.DeploymentID, "advisory_id": e.AdvisoryID, "ecosystem": ecosystemField(e.Ecosystem), "package": e.Package, "version": e.Version, "opened_day": e.OpenedDay, "fix_by": e.FixBy, "exploited": adv.Exploited != nil, "overdue": a.s.Highest > e.FixBy})
 	}
 	writeJSON(w, 200, map[string]any{"exposures": out, "has_more": hasMore})
 }
@@ -1339,42 +1636,147 @@ func (a *app) plan(w http.ResponseWriter, b []byte) {
 		fail(w, 409, "already_planned")
 		return
 	}
-	in := &policy.Input{Day: x.Day, Slots: x.Slots, Deployments: map[string]*policy.Deployment{}, Advisories: map[string]*policy.Advisory{}, Releases: map[string][]policy.Version{}}
-	for id, d := range a.s.Deployments {
-		p := &policy.Deployment{ID: id, Criticality: d.Criticality, Packages: map[string]policy.Version{}}
-		for _, day := range d.Windows {
-			p.Windows[day] = true
-		}
-		for pkg, vs := range d.Packages {
-			v, _ := policy.ParseVersion(vs)
-			p.Packages[pkg] = v
-		}
-		in.Deployments[id] = p
-	}
-	for id, ad := range a.s.Advisories {
-		in.Advisories[id] = &policy.Advisory{ID: id, Package: ad.Package, Ranges: ad.Ranges, Severity: ad.Severity, Likelihood: ad.Likelihood, PublishedDay: ad.Day, ExploitedDay: ad.Exploited}
-	}
-	for pkg, vs := range a.s.Releases {
-		for s := range vs {
-			v, _ := policy.ParseVersion(s)
-			in.Releases[pkg] = append(in.Releases[pkg], v)
-		}
-	}
-	for _, e := range a.s.Exposures {
-		in.Exposures = append(in.Exposures, policy.Exposure{DeploymentID: e.DeploymentID, AdvisoryID: e.AdvisoryID, OpenedDay: e.OpenedDay, FixBy: e.FixBy})
-	}
+	in, releaseText := a.policyInput(x.Day, x.Slots)
 	ups := policy.Plan(in)
 	if policy.Check(in, ups) != nil {
 		ups = policy.Baseline(in)
 	}
 	out := []map[string]any{}
 	for _, u := range ups {
-		out = append(out, map[string]any{"deployment_id": u.DeploymentID, "package": u.Package, "version": u.Version.String()})
+		text := releaseText[u.Pkg][u.Version]
+		out = append(out, map[string]any{"deployment_id": u.DeploymentID, "ecosystem": u.Pkg.Ecosystem, "package": u.Pkg.Name, "version": text})
 	}
 	resp := map[string]any{"plan": map[string]any{"day": x.Day, "slots": x.Slots, "upgrades": out}}
 	a.s.Plans[key] = resp
 	a.s.Highest = x.Day
 	writeJSON(w, 201, resp)
+}
+
+func (a *app) policyInput(day, slots int) (*policy.Input, map[policy.Pkg]map[policy.Version]string) {
+	in := &policy.Input{Day: day, Slots: slots, Deployments: map[string]*policy.Deployment{}, Advisories: map[string]*policy.Advisory{}, Releases: map[policy.Pkg][]policy.Release{}}
+	allTexts := map[policy.Pkg]map[string]bool{}
+	add := func(pkg policy.Pkg, s string) {
+		if s == "" {
+			return
+		}
+		if allTexts[pkg] == nil {
+			allTexts[pkg] = map[string]bool{}
+		}
+		allTexts[pkg][s] = true
+	}
+	for key, vs := range a.s.Releases {
+		eco, name, ok := splitPackageKey(key)
+		if !ok {
+			continue
+		}
+		pkg := policy.Pkg{Ecosystem: eco, Name: name}
+		for text := range vs {
+			add(pkg, text)
+		}
+	}
+	for _, d := range a.s.Deployments {
+		for key, text := range d.Packages {
+			eco, name, ok := splitPackageKey(key)
+			if ok {
+				add(policy.Pkg{Ecosystem: eco, Name: name}, text)
+			}
+		}
+	}
+	for _, ad := range a.s.Advisories {
+		pkg := policy.Pkg{Ecosystem: ecosystemField(ad.Ecosystem), Name: ad.Package}
+		for _, rg := range ad.RangeJSON {
+			if rg.Introduced != nil {
+				add(pkg, *rg.Introduced)
+			}
+			if rg.Fixed != nil {
+				add(pkg, *rg.Fixed)
+			}
+		}
+	}
+	ranks := map[policy.Pkg]map[string]policy.Version{}
+	textByRank := map[policy.Pkg]map[policy.Version]string{}
+	for pkg, set := range allTexts {
+		texts := make([]string, 0, len(set))
+		for s := range set {
+			texts = append(texts, s)
+		}
+		sort.Slice(texts, func(i, j int) bool {
+			c, _ := version.Compare(version.Ecosystem(pkg.Ecosystem), texts[i], texts[j])
+			return c < 0
+		})
+		ranks[pkg] = map[string]policy.Version{}
+		textByRank[pkg] = map[policy.Version]string{}
+		var rank policy.Version = -1
+		prev := ""
+		for _, s := range texts {
+			if prev == "" {
+				rank = 0
+			} else {
+				c, _ := version.Compare(version.Ecosystem(pkg.Ecosystem), prev, s)
+				if c != 0 {
+					rank++
+				}
+			}
+			ranks[pkg][s] = rank
+			if _, ok := textByRank[pkg][rank]; !ok {
+				textByRank[pkg][rank] = s
+			}
+			prev = s
+		}
+	}
+	for id, d := range a.s.Deployments {
+		pd := &policy.Deployment{ID: id, Criticality: d.Criticality, Packages: map[policy.Pkg]policy.Version{}}
+		for _, w := range d.Windows {
+			pd.Windows[w] = true
+		}
+		for key, text := range d.Packages {
+			eco, name, ok := splitPackageKey(key)
+			if ok {
+				pkg := policy.Pkg{Ecosystem: eco, Name: name}
+				pd.Packages[pkg] = ranks[pkg][text]
+			}
+		}
+		for _, f := range a.s.Freezes {
+			if f.DeploymentID == id && f.From <= day && day <= f.Until {
+				pd.Frozen = true
+				break
+			}
+		}
+		in.Deployments[id] = pd
+	}
+	for id, ad := range a.s.Advisories {
+		pkg := policy.Pkg{Ecosystem: ecosystemField(ad.Ecosystem), Name: ad.Package}
+		pa := &policy.Advisory{ID: id, Pkg: pkg, Severity: ad.Severity, Likelihood: ad.Likelihood, PublishedDay: ad.Day, ExploitedDay: ad.Exploited}
+		for _, rg := range ad.RangeJSON {
+			pr := policy.Range{}
+			if rg.Introduced != nil {
+				v := ranks[pkg][*rg.Introduced]
+				pr.Introduced = &v
+			}
+			if rg.Fixed != nil {
+				v := ranks[pkg][*rg.Fixed]
+				pr.Fixed = &v
+			}
+			pa.Ranges = append(pa.Ranges, pr)
+		}
+		in.Advisories[id] = pa
+	}
+	for key, vs := range a.s.Releases {
+		eco, name, ok := splitPackageKey(key)
+		if !ok {
+			continue
+		}
+		pkg := policy.Pkg{Ecosystem: eco, Name: name}
+		for text := range vs {
+			rank := ranks[pkg][text]
+			in.Releases[pkg] = append(in.Releases[pkg], policy.Release{Version: rank, Yanked: a.s.Yanks[yankedKey(key, text)]})
+			textByRank[pkg][rank] = text // a plan must echo the released text
+		}
+	}
+	for _, e := range a.s.Exposures {
+		in.Exposures = append(in.Exposures, policy.Exposure{DeploymentID: e.DeploymentID, AdvisoryID: e.AdvisoryID, OpenedDay: e.OpenedDay, FixBy: e.FixBy})
+	}
+	return in, textByRank
 }
 
 func validPathCursor(s string) bool {

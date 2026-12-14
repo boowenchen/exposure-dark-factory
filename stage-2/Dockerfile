@@ -3,6 +3,7 @@ WORKDIR /src
 COPY go.mod ./
 COPY *.go ./
 COPY policy/ ./policy/
+COPY version/ ./version/
 RUN GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o /out/exposure .
 
 FROM scratch

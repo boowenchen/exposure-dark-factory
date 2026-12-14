@@ -1,9 +1,9 @@
-# Run Stage 1
+# Run Stage 2
 
-From the `stage-1/` directory, build and start the service with:
+From the `stage-2/` directory, build and start the service with:
 
 ```sh
-docker build -t exposure-stage-1 . && docker run --rm -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-stage-1
+docker build -t exposure-stage-2 . && docker run --rm -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-stage-2
 ```
 
 The service listens on the port in `PORT`. Persistent state is stored in `DATA_DIR`, which
