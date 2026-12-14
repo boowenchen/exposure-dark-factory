@@ -1,4 +1,8 @@
-# FACTORY.md — Stage 1 (Exposure)
+# FACTORY.md — Exposure (Stages 1-3)
+
+The Stage 3 record is in the last section ("Stage 3"); sections 1-6 are the unchanged Stage 1 record.
+
+## Stage 1
 
 Maintained by the Coordinator. Numbers below are copied from seat reports in the room and
 tied to the revision they were measured on. Nothing here is estimated by the Coordinator.
@@ -120,4 +124,143 @@ built binary on a shared 4-core machine (absolute latencies are noisy), not the 
   only 1-4.5 % in the Verifier's generator because most of its loss is unclosable.
 - `windows` order in a deployment record is echoed as sent (spec is silent).
 - Decisions on spec ambiguities are the Coordinator rulings of section 3.
+- Final token usage and delivery accounting are left to the operator.
+
+---
+
+# Stage 3 — dependencies (`requires`, `via`) and reading the past (`as_of`)
+
+Specification: `/srv/df/released/stage-3/spec.md` (read directly by every seat; stage-1/2 specs
+stay in force). Only material through Stage 3 was used. `harness run --all` was never run in
+the room. Stage-1 and stage-2 directories are untouched (`git diff` on them is empty after the
+Stage 3 copy commits).
+
+## S3.1 Team, tools, workflow
+
+Same four seats and models as Stage 1 (section 1). One Band room; every turn ends with one
+addressed message; code through the local bare hub with `git pull --rebase`, no merges or
+force pushes. Each owner ran `/srv/df/ops/archive-stage 3` to copy their stage-2 files into
+`stage-3/` **unchanged** (separate copy commits), then built on the copy. Heavy runs went
+through `/srv/df/ops/heavy`; it returned BUSY (75) repeatedly because the Verifier's volume
+runs held it, so the Coordinator published a queue (Verifier volume run, then plan-latency
+diagnosis, then Optimizer timing/largest-size e2e) rather than letting seats poll.
+
+Ownership: Implementer - `stage-3/` product (`main.go`, `history.go`, `persistence.go`,
+`dashboard.go`, `version/`), `Dockerfile`, `RUN.md`, `check-build-context.sh`, Go unit tests;
+Verifier - `stage-3/verification/`; Optimizer - `stage-3/policy/`, `stage-3/bench/`;
+Coordinator - `README.md`, `FACTORY.md`.
+
+Requirement matrix (R1-R9, posted in the room at kickoff): R1 release `requires` validation
+and always-present field; R2 requires/holds semantics; R3 `via`; R4 plan rule 3 (joint,
+simultaneous upgrades, requirements of *and on* upgraded packages) and replaced rule 4;
+R5 amended starting policy; R6 `as_of` on `/exposures` and `/summary`; R7 `as_of` on
+`/deployments/{id}`; R8 stage-2 export import with the `as_of` floor; R9 regression and
+performance (1 s per request, durability, concurrency, history growth).
+
+## S3.2 Coordinator rulings (spec ambiguities)
+
+1. `via` follows requirement listings between packages the deployment runs, whether or not
+   they hold.
+2. Rule-3 legality is evaluated on the post-upgrade state; non-upgraded requirers of an
+   upgraded package still count.
+3. Starting policy "walk" = one full pass adding as it goes, repeated while it added anything;
+   if a pass added nothing, add the fewest-upgrades legal set for the first closable exposure.
+   Tie between equal-size sets: smallest `(package, version)` pairs in package order; emitted in
+   package order. List built once at plan start. Baseline differences are informational; rule
+   3/4 legality of every plan is the hard check.
+4. The `as_of` floor (highest recorded day) applies to imported stage-1/stage-2 documents only;
+   a stage-3 export/import must preserve full history.
+5. Service guard: Baseline runs only when `policy.Check` returns a real violation. A slow
+   Plan+Check keeps Plan's rule-3-legal result (running Baseline after a late Plan could only
+   push a request past 1 s).
+
+## S3.3 Architecture of the new contribution (copied vs new)
+
+Unchanged copy of Stage 2: HTTP framework, auth/envelope/validation order, idempotency, WAL
+persistence with grouped fsync and snapshots, ecosystem version ordering (`version/`),
+dashboard, bench and verification scaffolding. New in Stage 3:
+- `requires` validation and storage on releases; `via` (top-level reachability over
+  requirement edges between running packages, per version run, `[]` never `null`).
+- `history.go`: append-only exposure history with an open-record index, a cached event
+  timeline for `summary?as_of`, and indexed scans; `as_of` on exposures, summary and
+  deployments. Advisory publication touches only each deployment's current packages.
+- Stage-3 export carries `schema_version: 3` and history (sorted, byte-stable across restart);
+  import of unmarked stage-1/2 documents sets releases' `requires` to `[]` and the `as_of`
+  floor.
+- `policy/`: requirement-aware `Plan`/`Baseline`/`Check` (rule 3 joint legality; rule 4 by an
+  exact search over sets of one deployment's upgrades with a compiled search, viability filter,
+  failure cache, deterministic node limits 5k per search / 150k per plan and a 150 ms
+  wall-clock guard; a cut search returns `policy.ErrUndecided`, never "infeasible").
+- Verification: `refmodel3.py` (independent spec-derived oracle: requires, via with cycles and
+  diamonds, as_of history, joint legality, replaced rule 4, amended starting policy), and
+  suites `test_requires`, `test_asof`, `test_plans3`, `test_model3` (randomized service-vs-model
+  differential over every `as_of` day), `test_import_stage2` (against the sealed stage-2
+  binary), `test_volume3`, diagnostics `diag_plan_latency.py`, `diag_roundtrip.py`.
+
+## S3.4 Incidents and recovery
+
+| # | Found by (revision) | Defect | Fix |
+|---|---|---|---|
+| 1 | Verifier (a668d90) | `via` serialized `null` for rootless cycles instead of `[]` | `c753b13`, regression test |
+| 2 | Verifier (c753b13) | `POST /plans` 3.4-23 s at full volume with requirements (limit 1 s); 78 % of policy time in the set search | Optimizer compiled search, caches, node limits and wall-clock guard (`3e9e759`, `ad5469b`, `366df6e`); Implementer indexed `policyInput` and removed the 700 ms post-call switch to Baseline (`e4a6db2`, `db12fd7`) |
+| 3 | Verifier (c753b13/db12fd7) | `POST /advisories` 1.8-2.2 s once history existed, growing with history | `4e50e32`: only current packages touched; open-record index; `summary?as_of` timeline cache |
+| 4 | Verifier (db12fd7) | stage-3 export imported into stage-3 lost history (`as_of` 0..4 gave 422) | `a5b2020`: `schema_version: 3`, history preserved, floor only for unmarked docs; sorted exposure history |
+
+Also: Verifier's 20 earlier shape failures in stage-1/2 suites were stale expectations
+(`requires`, `via` fields), updated in the suites, not product bugs. The Optimizer's first
+e2e on `a668d90` showed `GET /exposures?as_of` at 0.906 s at default size; the history
+changes removed it from the slowest endpoints.
+
+## S3.5 Measured results (integrated revision)
+
+Product and policy revision `4e50e32`; hub head used for the Verifier verdict `e17ad2b`
+(later commits touch only `stage-3/bench` and records). All runs used locally built binaries
+(not the container) on a shared machine; absolute latencies are noisy.
+
+- **Verifier functional suite on `4e50e32`:** 433 passed, 16 skipped (8+5 stale stage-1
+  `test_model_diff` cases superseded by `test_model3`, 3 not applicable/unspecified), including
+  requires validation and precedence, `as_of` semantics and bounds, the spec's libz/api/worker
+  example, randomized differential with every `as_of` day, stage-2 import from the sealed
+  stage-2 binary, stage-1 import, restart durability, dashboard (Playwright, mobile + desktop),
+  concurrency and idempotency.
+- **Full volume** (300 deployments, 100 packages, 3,000 releases with 0-10 requires, 600
+  advisories, 30 packages/deployment, 180 days of scans/plans): no request over 1 s;
+  `POST /plans` 0.19-0.26 s (p50 194 ms, max 254 ms; was 3-23 s); `POST /advisories` p50 4.9 ms,
+  p99 8.2 ms, max 82 ms (was 1.8-2.2 s); `summary?as_of` p50 0.7 ms, max 28 ms; as_of
+  exposures per deployment p99 26 ms; deployment as_of p99 3.4 ms; scan p99 12.5 ms (max
+  436 ms); release p99 8 ms; RSS 85 MB after load, 285 MB after 180 days, 153 MB after as_of
+  reads; export 40 MB in 0.37 s.
+- **Burst of 50 in flight** (6,932 requests: summary, exposures, as_of reads, scans, releases
+  with requires, yanks): no 5xx, worst latency 884 ms (`as_of` summary under load), RSS 266 MB.
+  The Verifier notes the margin under 1 s is not wide on this machine.
+- **kill -9 with history:** as_of views at days 0, 1, mid, highest and highest+1, export
+  (order-insensitive), and replayed plan/release by key are equal after restart and after
+  an export/import round trip.
+- **Plan quality, Optimizer** (`world_3` quarters, ratio = loss / starting-policy loss):
+  e2e over HTTP on `4e50e32`, seed 101 standard 90,835,182 (0.420, audit pass, slowest
+  request 0.168 s), staggered 127,118,663 (0.422, audit pass, slowest 0.196 s); in-process
+  held-out shared 0.416; largest size seed 201 staggered 0.313 (1,427,440,883 baseline vs
+  447,062,580), 0 invalid plans by the world's rule 3/4 check and `policy.Check`. Losses
+  equal the in-process model exactly.
+- **Coordinator check at `4e50e32`:** `CGO_ENABLED=0 GOPROXY=off go build -mod=readonly` and
+  `go vet ./...` pass in `stage-3/`; `check-build-context.sh` passes. The Implementer reports
+  `go test -count=1 ./...` passing; the Coordinator's own re-run of the Go tests was blocked by
+  the heavy lock (BUSY) at the time of writing.
+
+## S3.6 Limitations (stated plainly)
+
+- The Docker image was **not built or run**: the `factory` user has no Docker socket access, so
+  no seat could. Only the static build-context check and an equivalent offline `go build` were
+  run. 2 vCPU / 3 GiB limits and `docker kill` were therefore not exercised; kill -9 evidence is
+  against a local process.
+- Rule 4 completeness is guaranteed only when the policy search is not cut. At the Verifier's
+  full-volume synthetic load the node limits bind every day (random requirements make most sets
+  infeasible), but slots are full there, so rule 4 is not in play; on `world_3` the limits
+  never bind. A cut search yields `ErrUndecided`: the plan stays rule-3 legal but a closable set
+  could in principle be missed when slots are free.
+- The exact-match differential of the Optimizer's Baseline against the Verifier's
+  `refmodel3.baseline3` through `plancli` was not run (status: informational per ruling 3);
+  legality of every service plan was checked instead.
+- Burst worst latency (884 ms) is queueing on a shared machine, margin under 1 s is not wide.
+- The tie-break among equal-size minimal upgrade sets is a Coordinator ruling (spec is silent).
 - Final token usage and delivery accounting are left to the operator.
