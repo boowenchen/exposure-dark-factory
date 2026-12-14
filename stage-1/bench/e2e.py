@@ -41,7 +41,10 @@ def main() -> None:
         row = {"seed": seed, "size": args.size}
         try:
             played = world.World(quarter, service)
-            played.play()
+            while played.step():
+                if played.day % 30 == 0:
+                    print(f"seed {seed}: day {played.day}, {service.calls} calls, "
+                          f"{time.monotonic() - started:.0f} s", file=sys.stderr, flush=True)
             world.audit(played)
             row["loss"] = played.result.loss
         except Exception as error:  # pylint: disable=broad-exception-caught

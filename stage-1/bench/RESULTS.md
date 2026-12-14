@@ -39,3 +39,15 @@ scratch `DATA_DIR`; no docker access in this environment) and runs `world_1.audi
 | 102 | default | 38,920,958 | 38,920,958 | 78,840,320 | 0.494 | pass | 0.174 s | 5,113 |
 
 The product's loss equals the bench model's exactly, so the model numbers above carry over.
+
+## Final product hash 1486df1 (end to end)
+
+Local binary built from 1486df1 (`go build`), fresh `DATA_DIR`, `bench/e2e.py` + `world_1.audit`.
+
+| Seed | Size | Product loss | §14 baseline loss | Ratio | Audit | Slowest request | Calls |
+|---|---|---|---|---|---|---|---|
+| 101 | default | 33,592,859 | 60,511,049 | 0.555 | pass | 0.184 s | 5,092 |
+| 102 | default | 38,920,958 | 78,840,320 | 0.494 | pass | 0.179 s | 5,113 |
+
+Identical losses to 92d19c4 + 7f51e8f and to the bench model. Largest size (seed 201) on 1486df1:
+pending, scheduled after the Verifier's heavy gates.
