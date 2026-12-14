@@ -243,9 +243,15 @@ Product and policy revision `4e50e32`; hub head used for the Verifier verdict `e
   447,062,580), 0 invalid plans by the world's rule 3/4 check and `policy.Check`. Losses
   equal the in-process model exactly.
 - **Coordinator check at `4e50e32`:** `CGO_ENABLED=0 GOPROXY=off go build -mod=readonly` and
-  `go vet ./...` pass in `stage-3/`; `check-build-context.sh` passes. The Implementer reports
-  `go test -count=1 ./...` passing; the Coordinator's own re-run of the Go tests was blocked by
-  the heavy lock (BUSY) at the time of writing.
+  `go vet ./...` pass in `stage-3/`; `check-build-context.sh` passes. After the heavy lock
+  freed, the Coordinator re-ran `go test -count=1 . ./policy/ ./version/` at hub head `a9c8411`
+  (stage-3 product and policy files identical to `4e50e32`): all three packages `ok`, and
+  `go vet ./...` passes.
+- **Largest size end to end, Optimizer** (over HTTP against the `4e50e32` product, 2 pinned
+  CPUs): `world_3` seed 201 staggered, loss 447,062,580 = 0.313 of Baseline (1,427,440,883),
+  equal to the in-process model, `world_3.audit` passes, slowest request 0.458 s
+  (`POST /plans` 0.382 s). In process at the Verifier's adversarial volume: Plan max 199 ms,
+  Baseline 153 ms, Check 10 ms.
 
 ## S3.6 Limitations (stated plainly)
 
@@ -264,3 +270,14 @@ Product and policy revision `4e50e32`; hub head used for the Verifier verdict `e
 - Burst worst latency (884 ms) is queueing on a shared machine, margin under 1 s is not wide.
 - The tie-break among equal-size minimal upgrade sets is a Coordinator ruling (spec is silent).
 - Final token usage and delivery accounting are left to the operator.
+
+## S3.7 Sign-off (all on product/policy `4e50e32`; hub head `a9c8411` adds only bench, verification and docs)
+
+- Implementer: `4e50e32` final product revision, no product change after it; `go test -count=1
+  ./...`, `go vet` and `check-build-context.sh` pass; `RUN.md` and Dockerfile final.
+- Verifier: no open defects on `4e50e32`; `stage-3/verification` final at `e17ad2b`.
+- Optimizer: policy `366df6e` is an ancestor of `4e50e32`; `stage-3/policy` unchanged since;
+  `bench/RESULTS.md` final at `a9c8411`; no open defects.
+- Coordinator: build, vet, unit tests and build-context check re-run at the hub head; evidence
+  above is tied to `4e50e32`. Stage 3 is sealed on that evidence, subject to the limitations in
+  S3.6 (no container build, optional Baseline differential not run).
