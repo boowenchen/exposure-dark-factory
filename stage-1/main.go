@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -314,7 +315,9 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 			fail(w, 422, "validation_failed")
 			return
 		}
-		fp = fingerprint(r.Method, r.URL.Path, body)
+		canonical, canonicalErr := canonicalJSON(body)
+		if canonicalErr != nil { fail(w,422,"validation_failed"); return }
+		fp = fingerprint(r.Method, r.URL.Path, canonical)
 		idemID = callerKey(c) + "\x00" + k
 		if previous, found := a.s.Idempotency[idemID]; found {
 			if previous.Fingerprint != fp {
@@ -1401,6 +1404,25 @@ func validPathCursor(s string) bool {
 func fingerprint(method, path string, b []byte) string {
 	h := sha256.Sum256(append([]byte(method+" "+path+"\n"), b...))
 	return hex.EncodeToString(h[:])
+}
+
+// canonicalJSON hashes the parsed JSON value: object key order, insignificant
+// whitespace and equivalent integer spellings do not change request identity.
+func canonicalJSON(body []byte) ([]byte,error) {
+	d:=json.NewDecoder(bytes.NewReader(body));d.UseNumber();var value any
+	if err:=d.Decode(&value);err!=nil{return nil,err};var extra any;if err:=d.Decode(&extra);err!=io.EOF{return nil,errors.New("trailing JSON")}
+	normalized,err:=normalizeJSON(value);if err!=nil{return nil,err};return json.Marshal(normalized)
+}
+func normalizeJSON(value any)(any,error){
+	switch v:=value.(type){
+	case json.Number:
+		n,ok:=new(big.Int).SetString(v.String(),10);if !ok{return nil,errors.New("non-integer number")};return json.Number(n.String()),nil
+	case []any:
+		out:=make([]any,len(v));for i,item:=range v{x,err:=normalizeJSON(item);if err!=nil{return nil,err};out[i]=x};return out,nil
+	case map[string]any:
+		out:=make(map[string]any,len(v));for key,item:=range v{x,err:=normalizeJSON(item);if err!=nil{return nil,err};out[key]=x};return out,nil
+	default:return value,nil
+	}
 }
 
 var _ = fmt.Sprintf
