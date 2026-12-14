@@ -1,10 +1,10 @@
-"""End-to-end bench: play seeded quarters of the released stage-1 world against a running
+"""End-to-end bench: play seeded quarters of the released stage-2 world (ecosystems, yanks, freezes) against a running
 service over HTTP (the real product), audit it, and report loss and latency.
 
     python3 bench/e2e.py --url http://127.0.0.1:18080 --seeds 101-105 [--size largest]
 
 The world simulator is imported read-only from EXPOSURE_RELEASED (default
-/srv/df/released/stage-1). Compare the loss with `bench/sim.py --policies "baseline;plan"` on
+/srv/df/released/stage-2). Compare the loss with `bench/sim.py --policies "baseline;plan"` on
 the same seeds: the service's loss should equal the model's `plan` loss exactly.
 """
 from __future__ import annotations
@@ -15,8 +15,8 @@ import os
 import sys
 import time
 
-sys.path.insert(0, os.environ.get("EXPOSURE_RELEASED", "/srv/df/released/stage-1"))
-import world_1 as world  # noqa: E402  pylint: disable=wrong-import-position
+sys.path.insert(0, os.environ.get("EXPOSURE_RELEASED", "/srv/df/released/stage-2"))
+import world_2 as world  # noqa: E402  pylint: disable=wrong-import-position
 
 
 def seeds(text: str) -> list[int]:
