@@ -287,7 +287,17 @@ func TestWALSnapshotCompactsAndReplaysFollowingRecords(t *testing.T) {
 	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
 		t.Fatalf("reset: %d", got.Code)
 	}
-	for i := 1; i <= 130; i++ {
+	for i := 1; i <= 65; i++ {
+		head := http.Header{"Authorization": []string{"Bearer feed"}, "Idempotency-Key": []string{fmt.Sprintf("k-%d", i)}}
+		body := fmt.Sprintf(`{"package":"libz","version":"1.0.%d","day":0}`, i)
+		if got := requestApp(t, a, "POST", "/releases", head, body); got.Code != 201 {
+			t.Fatalf("release %d: %d %s", i, got.Code, got.Body.String())
+		}
+	}
+	if err := a.snapshotAndTruncate(); err != nil {
+		t.Fatalf("write checkpoint: %v", err)
+	}
+	for i := 66; i <= 130; i++ {
 		head := http.Header{"Authorization": []string{"Bearer feed"}, "Idempotency-Key": []string{fmt.Sprintf("k-%d", i)}}
 		body := fmt.Sprintf(`{"package":"libz","version":"1.0.%d","day":0}`, i)
 		if got := requestApp(t, a, "POST", "/releases", head, body); got.Code != 201 {
@@ -1029,6 +1039,7 @@ func TestOptimizedExposureViewsMatchUnindexedReplayRandomHistories(t *testing.T)
 				a.exposureHistoryByPair[pair] = a.replayExposurePairUnindexed(dep, aid, 8, ^uint64(0))
 			}
 		}
+		a.rebuildExposurePairDayIndex()
 		for day := 0; day <= 8; day++ {
 			want := referenceIntervalsAt(a, day)
 			if got := a.exposureIntervalsAt(day); !sameExposureRows(got, want) {

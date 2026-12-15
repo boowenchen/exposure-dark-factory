@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"math/bits"
 	"net/http"
 	"os"
 	"regexp"
@@ -177,10 +178,15 @@ type app struct {
 	stop                  chan struct{}
 	stopped               chan struct{}
 	exposureHistoryByPair map[exposurePairKey][]exposure
+	exposurePairIDs       map[exposurePairKey]uint32
+	exposurePairsByID     []exposurePairKey
+	exposurePairBitsByDay [][]uint64
+	exposurePairIndexDay  int
 	scansByDeployment     map[string][]int
 	scansByPackage        map[deploymentPackageKey][]int
 	deploymentsByPkg      map[string]map[string]struct{}
 	advisoriesByPkg       map[string][]string
+	acceptancesByPair     map[exposurePairKey][]acceptanceRecord
 	summaryMu             sync.Mutex
 	summaryCache          []summaryPoint
 	summaryCacheReady     bool
@@ -273,10 +279,16 @@ func (a *app) rebuildHistoryIndexes() {
 		pair := exposurePairKey{deployment: e.DeploymentID, advisory: e.AdvisoryID}
 		a.exposureHistoryByPair[pair] = append(a.exposureHistoryByPair[pair], e)
 	}
+	a.rebuildExposurePairDayIndex()
 	a.scansByDeployment = make(map[string][]int, len(a.s.Deployments))
 	a.scansByPackage = make(map[deploymentPackageKey][]int)
 	a.deploymentsByPkg = make(map[string]map[string]struct{})
 	a.advisoriesByPkg = make(map[string][]string, len(a.s.Advisories))
+	a.acceptancesByPair = make(map[exposurePairKey][]acceptanceRecord, len(a.s.Acceptances))
+	for _, acceptance := range a.s.Acceptances {
+		pair := exposurePairKey{deployment: acceptance.DeploymentID, advisory: acceptance.AdvisoryID}
+		a.acceptancesByPair[pair] = append(a.acceptancesByPair[pair], acceptance)
+	}
 	for i, scan := range a.s.Scans {
 		a.scansByDeployment[scan.DeploymentID] = append(a.scansByDeployment[scan.DeploymentID], i)
 		for pkg := range scan.Packages {
@@ -311,6 +323,121 @@ func (a *app) rebuildHistoryIndexes() {
 		})
 		a.indexScansForPackages(dep, indexes)
 	}
+}
+
+// rebuildExposurePairDayIndex builds a compact day-to-open-pair bitmap. A plain
+// historical read previously visited every pair ever seen, even when only a
+// fraction were open on the requested day. Bitmaps let the read visit only the
+// active pairs after a word-level scan, and avoid allocating a map per request.
+func (a *app) rebuildExposurePairDayIndex() {
+	a.exposurePairIDs = make(map[exposurePairKey]uint32, len(a.exposureHistoryByPair))
+	a.exposurePairsByID = make([]exposurePairKey, 0, len(a.exposureHistoryByPair))
+	for pair := range a.exposureHistoryByPair {
+		a.exposurePairIDs[pair] = uint32(len(a.exposurePairsByID))
+		a.exposurePairsByID = append(a.exposurePairsByID, pair)
+	}
+	a.exposurePairBitsByDay = make([][]uint64, a.s.Highest+1)
+	words := (len(a.exposurePairsByID) + 63) / 64
+	for day := range a.exposurePairBitsByDay {
+		a.exposurePairBitsByDay[day] = make([]uint64, words)
+	}
+	for pair, segments := range a.exposureHistoryByPair {
+		id := a.exposurePairIDs[pair]
+		a.setExposurePairTimeline(id, segments, true)
+	}
+	a.exposurePairIndexDay = a.s.Highest
+}
+
+func (a *app) ensureExposurePairDay(day int) {
+	if day < 0 {
+		return
+	}
+	words := (len(a.exposurePairsByID) + 63) / 64
+	for len(a.exposurePairBitsByDay) <= day {
+		a.exposurePairBitsByDay = append(a.exposurePairBitsByDay, make([]uint64, words))
+	}
+	for i := range a.exposurePairBitsByDay {
+		if len(a.exposurePairBitsByDay[i]) < words {
+			a.exposurePairBitsByDay[i] = append(a.exposurePairBitsByDay[i], make([]uint64, words-len(a.exposurePairBitsByDay[i]))...)
+		}
+	}
+}
+
+func (a *app) setExposurePairRange(id uint32, start, end int, active bool) {
+	if start < 0 {
+		start = 0
+	}
+	if end > a.s.Highest+1 {
+		end = a.s.Highest + 1
+	}
+	if start >= end {
+		return
+	}
+	if end-1 >= len(a.exposurePairBitsByDay) {
+		a.ensureExposurePairDay(end - 1)
+	}
+	mask := uint64(1) << (id % 64)
+	word := id / 64
+	for day := start; day < end; day++ {
+		if active {
+			a.exposurePairBitsByDay[day][word] |= mask
+		} else {
+			a.exposurePairBitsByDay[day][word] &^= mask
+		}
+	}
+}
+
+func (a *app) setExposurePairTimeline(id uint32, segments []exposure, active bool) {
+	var previous exposure
+	hasPrevious := false
+	for _, e := range segments {
+		start := e.OpenedDay
+		if hasPrevious && previous.OpenedDay == e.OpenedDay && previous.ClosedDay != nil {
+			start = *previous.ClosedDay
+		}
+		end := a.s.Highest + 1
+		if e.ClosedDay != nil {
+			end = *e.ClosedDay
+		}
+		a.setExposurePairRange(id, start, end, active)
+		previous = e
+		hasPrevious = true
+	}
+}
+
+func (a *app) exposurePairID(pair exposurePairKey) uint32 {
+	if a.exposurePairIDs == nil {
+		a.exposurePairIDs = make(map[exposurePairKey]uint32)
+	}
+	if id, ok := a.exposurePairIDs[pair]; ok {
+		return id
+	}
+	id := uint32(len(a.exposurePairsByID))
+	a.exposurePairIDs[pair] = id
+	a.exposurePairsByID = append(a.exposurePairsByID, pair)
+	a.ensureExposurePairDay(a.s.Highest)
+	return id
+}
+
+// extendExposurePairDayIndex runs after a successful write. Only currently
+// open pairs can gain membership on newly accepted days; closed timelines are
+// updated directly when their affected pair is rebuilt.
+func (a *app) extendExposurePairDayIndex() {
+	if a.exposurePairIDs == nil {
+		a.rebuildExposurePairDayIndex()
+		return
+	}
+	if a.s.Highest <= a.exposurePairIndexDay {
+		return
+	}
+	start := a.exposurePairIndexDay + 1
+	a.ensureExposurePairDay(a.s.Highest)
+	for _, e := range a.s.Exposures {
+		pair := exposurePairKey{deployment: e.DeploymentID, advisory: e.AdvisoryID}
+		id := a.exposurePairID(pair)
+		a.setExposurePairRange(id, start, a.s.Highest+1, true)
+	}
+	a.exposurePairIndexDay = a.s.Highest
 }
 
 // indexScansForPackages keeps every scan after a package first appears in the
@@ -1010,6 +1137,9 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 		a.summary(w, r)
 	default:
 		fail(w, 404, "not_found")
+	}
+	if r.Method == http.MethodPost {
+		a.extendExposurePairDayIndex()
 	}
 	if idemID != "" {
 		if c, ok := w.(*capture); ok {
@@ -2302,6 +2432,11 @@ func (a *app) accept(w http.ResponseWriter, b []byte, c caller) {
 	}
 	acc := acceptanceRecord{DeploymentID: x.DeploymentID, AdvisoryID: x.AdvisoryID, From: x.Day, Until: x.Until, Sequence: a.nextMoment()}
 	a.s.Acceptances = append(a.s.Acceptances, acc)
+	if a.acceptancesByPair == nil {
+		a.acceptancesByPair = make(map[exposurePairKey][]acceptanceRecord)
+	}
+	pair := exposurePairKey{deployment: acc.DeploymentID, advisory: acc.AdvisoryID}
+	a.acceptancesByPair[pair] = append(a.acceptancesByPair[pair], acc)
 	a.s.Highest = x.Day
 	writeJSON(w, 201, map[string]any{"acceptance": map[string]any{"deployment_id": acc.DeploymentID, "advisory_id": acc.AdvisoryID, "from": acc.From, "until": acc.Until}})
 }
@@ -2316,6 +2451,8 @@ type scanBody struct {
 }
 
 func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
+	profile := os.Getenv("WRITE_TIMING") == "1"
+	started := time.Now()
 	var x scanBody
 	if decode(b, &x) != nil || x.Day < 0 || x.Packages == nil {
 		fail(w, 422, "validation_failed")
@@ -2353,6 +2490,7 @@ func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
 			return
 		}
 	}
+	validatedAt := time.Now()
 	d := a.s.Deployments[id]
 	newCurrent := d.LastScan == nil || x.Day >= *d.LastScan
 	if newCurrent {
@@ -2392,10 +2530,15 @@ func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
 		delete(a.scansByPackage, deploymentPackageKey{deployment: id, packageKey: pkg})
 	}
 	a.indexScansForPackages(id, a.scansByDeployment[id])
+	indexedAt := time.Now()
 	if x.Day > a.s.Highest {
 		a.s.Highest = x.Day
 	}
 	a.rebuildPairsForPackages(id, changedPackages)
+	finished := time.Now()
+	if profile && finished.Sub(started) > 25*time.Millisecond {
+		log.Printf("scan timing deployment=%s day=%d validation=%s index=%s reconcile=%s total=%s", id, x.Day, validatedAt.Sub(started), indexedAt.Sub(validatedAt), finished.Sub(indexedAt), finished.Sub(started))
+	}
 	writeJSON(w, 200, map[string]any{"deployment": a.deploymentJSON(d)})
 }
 
@@ -2519,9 +2662,13 @@ func (a *app) rebuildExposurePairs(pairs map[exposurePairKey]struct{}) {
 		a.rebuildHistoryIndexes()
 	}
 	for pair := range pairs {
+		id := a.exposurePairID(pair)
+		oldRows := a.exposureHistoryByPair[pair]
+		a.setExposurePairTimeline(id, oldRows, false)
 		delete(a.s.Exposures, exposureKey(pair.deployment, pair.advisory))
 		rows := a.replayExposurePair(pair.deployment, pair.advisory, a.s.Highest, ^uint64(0))
 		a.exposureHistoryByPair[pair] = rows
+		a.setExposurePairTimeline(id, rows, true)
 		for _, e := range rows {
 			if e.ClosedDay == nil {
 				e.AcceptedUntil = a.acceptedUntil(pair.deployment, pair.advisory, a.s.Highest)
@@ -2777,6 +2924,27 @@ func (a *app) exposureIntervalsAt(day int) []exposure {
 	if a.exposureHistoryByPair == nil {
 		a.rebuildHistoryIndexes()
 	}
+	if day >= 0 && day < len(a.exposurePairBitsByDay) {
+		rowCount := 0
+		for _, word := range a.exposurePairBitsByDay[day] {
+			rowCount += bits.OnesCount64(word)
+		}
+		rows := make([]exposure, 0, rowCount)
+		for wordIndex, word := range a.exposurePairBitsByDay[day] {
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				id := wordIndex*64 + bit
+				if id < len(a.exposurePairsByID) {
+					pair := a.exposurePairsByID[id]
+					if e, ok := exposureSegmentAtDay(a.exposureHistoryByPair[pair], day); ok {
+						rows = append(rows, e)
+					}
+				}
+				word &= word - 1
+			}
+		}
+		return rows
+	}
 	rows := make([]exposure, 0, len(a.s.Exposures))
 	for _, segments := range a.exposureHistoryByPair {
 		// Effective starts are nondecreasing within the ordered pair timeline.
@@ -2798,6 +2966,21 @@ func (a *app) exposureIntervalsAt(day int) []exposure {
 		}
 	}
 	return rows
+}
+
+func exposureSegmentAtDay(segments []exposure, day int) (exposure, bool) {
+	idx := sort.Search(len(segments), func(i int) bool {
+		start := segments[i].OpenedDay
+		if i > 0 && segments[i-1].OpenedDay == segments[i].OpenedDay && segments[i-1].ClosedDay != nil {
+			start = *segments[i-1].ClosedDay
+		}
+		return start > day
+	})
+	if idx == 0 {
+		return exposure{}, false
+	}
+	e := segments[idx-1]
+	return e, e.ClosedDay == nil || day < *e.ClosedDay
 }
 
 func (a *app) knownExposuresAtBefore(day int, cutoff uint64) []exposure {
@@ -2988,11 +3171,24 @@ func (a *app) acceptedUntil(deploymentID, advisoryID string, day int) *int {
 }
 func (a *app) acceptedUntilBefore(deploymentID, advisoryID string, day int, cutoff uint64) *int {
 	var highest *int
-	for _, v := range a.s.Acceptances {
+	acceptances := a.acceptancesByPair[exposurePairKey{deployment: deploymentID, advisory: advisoryID}]
+	if a.acceptancesByPair == nil {
+		for _, v := range a.s.Acceptances {
+			if v.Sequence >= cutoff {
+				continue
+			}
+			if v.DeploymentID == deploymentID && v.AdvisoryID == advisoryID && v.From <= day && day <= v.Until && (highest == nil || v.Until > *highest) {
+				n := v.Until
+				highest = &n
+			}
+		}
+		return highest
+	}
+	for _, v := range acceptances {
 		if v.Sequence >= cutoff {
 			continue
 		}
-		if v.DeploymentID == deploymentID && v.AdvisoryID == advisoryID && v.From <= day && day <= v.Until && (highest == nil || v.Until > *highest) {
+		if v.From <= day && day <= v.Until && (highest == nil || v.Until > *highest) {
 			n := v.Until
 			highest = &n
 		}

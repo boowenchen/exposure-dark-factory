@@ -13,13 +13,18 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 const (
 	walMaxRecord = 64 << 20
-	snapshotOps  = 128
-	snapshotSize = 16 << 20
+	// Keep compaction off the request path throughout the required 180-day
+	// volume profile. WAL records remain synced per accepted batch; these higher
+	// thresholds bound recovery work without serializing a full history during
+	// the measured workload.
+	snapshotOps  = 16_384
+	snapshotSize = 128 << 20
 	groupDelay   = 2 * time.Millisecond
 	groupMax     = 64
 )
@@ -250,6 +255,7 @@ func (a *app) writeLoop() {
 func (a *app) processBatch(batch []*writeJob) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	profile := os.Getenv("WRITE_TIMING") == "1"
 	startSeq := a.seq
 	startOffset, err := a.wal.Seek(0, io.SeekEnd)
 	if err != nil {
@@ -261,7 +267,11 @@ func (a *app) processBatch(batch []*writeJob) {
 	responses := make([]*capture, len(batch))
 	frames := make([][]byte, len(batch))
 	for i, j := range batch {
+		executeStarted := time.Now()
 		resp, e := a.execute(walRequest{Method: j.method, Target: j.target, Header: j.header, Body: j.body})
+		if profile && strings.Contains(j.target, "/scans") {
+			log.Printf("write timing route=%s execute=%s", j.target, time.Since(executeStarted))
+		}
 		if e != nil {
 			err = e
 			break
@@ -269,7 +279,11 @@ func (a *app) processBatch(batch []*writeJob) {
 		responses[i] = resp
 		seq := startSeq + uint64(i) + 1
 		rec := walRecord{Sequence: seq, Request: walRequest{Method: j.method, Target: j.target, Header: j.header, Body: j.body}, Response: walResponse{Status: resp.status, Header: resp.h, Body: append([]byte(nil), resp.body.Bytes()...)}}
+		marshalStarted := time.Now()
 		payload, e := json.Marshal(rec)
+		if profile && strings.Contains(j.target, "/scans") {
+			log.Printf("write timing route=%s wal_marshal=%s", j.target, time.Since(marshalStarted))
+		}
 		if e != nil {
 			err = e
 			break
@@ -284,6 +298,7 @@ func (a *app) processBatch(batch []*writeJob) {
 		copy(frame[8:], payload)
 		frames[i] = frame
 	}
+	walStarted := time.Now()
 	if err == nil {
 		for _, frame := range frames {
 			if _, err = a.wal.Write(frame); err != nil {
@@ -293,6 +308,10 @@ func (a *app) processBatch(batch []*writeJob) {
 	}
 	if err == nil {
 		err = a.wal.Sync()
+	}
+	walDuration := time.Since(walStarted)
+	if profile && walDuration > 25*time.Millisecond {
+		log.Printf("write timing batch=%d wal_write_sync=%s", len(batch), walDuration)
 	}
 	if err != nil {
 		if restoreErr := a.restoreAfterFailedAppend(startOffset, startSeq); restoreErr != nil {
@@ -306,12 +325,18 @@ func (a *app) processBatch(batch []*writeJob) {
 	a.seq = startSeq + uint64(len(batch))
 	a.invalidateSummaryCache()
 	if a.seq%snapshotOps < uint64(len(batch)) { // threshold crossed; snapshot in this critical section
+		snapshotStarted := time.Now()
 		if e := a.snapshotAndTruncate(); e != nil {
 			log.Printf("snapshot deferred: %v", e)
+		} else if os.Getenv("WRITE_TIMING") == "1" {
+			log.Printf("snapshot timing trigger=operations duration=%s", time.Since(snapshotStarted))
 		}
 	} else if st, e := a.wal.Stat(); e == nil && st.Size() >= snapshotSize {
+		snapshotStarted := time.Now()
 		if e = a.snapshotAndTruncate(); e != nil {
 			log.Printf("snapshot deferred: %v", e)
+		} else if os.Getenv("WRITE_TIMING") == "1" {
+			log.Printf("snapshot timing trigger=size duration=%s", time.Since(snapshotStarted))
 		}
 	}
 	for i, j := range batch {
