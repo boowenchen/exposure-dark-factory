@@ -151,7 +151,8 @@ def test_advisory_shape_and_flow(w):
     ranges = [{"introduced": "1.0.0", "fixed": "1.2.0"}, {"introduced": None, "fixed": "0.5.0"}]
     r = expect(w.advise("A1", ranges=ranges, sev=75, lik=120, day=3), 201)
     want = {"advisory": {"advisory_id": "A1", "ecosystem": "plain", "package": "libz", "ranges": ranges, "severity": 75,
-                         "likelihood": 120, "published_day": 3, "exploited_day": None}}
+                         "likelihood": 120, "published_day": 3, "exploited_day": None,
+                         "amended_day": None, "withdrawn_day": None}}
     assert r.json() == want
     expect(w.advise("A1", day=3), 409, "already_exists")
     expect(w.advise("A1", day=4, sev=1), 409, "already_exists")
