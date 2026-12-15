@@ -34,3 +34,24 @@ def test_via_for_past_days_survives_later_releases_late_scans_and_amendments():
         assert via_at(w, dep, "ZV1", as_of=a) == want, a
     assert via_at(w, dep, "ZV2", as_of=9) == ["app"]
     assert via_at(w, dep, "ZV2", as_of=8) is None
+
+
+def test_via_for_past_days_when_a_later_release_adds_requires():
+    w = World()
+    dep = w.body["deployments"][0]["deployment_id"]
+    for v in ("1.0.0", "1.3.0"):
+        expect(rel(w, "libz", v, 0), 201)
+    expect(rel(w, "app", "1.0.0", 0), 201)                       # no requirements: app and libz are both top-level
+    expect(w.advise("ZV3", pkg="libz", sev=60, day=0), 201)
+    expect(w.scan(dep, {"app": "1.0.0", "libz": "1.0.0"}, 3), 200)
+    for a in (3,):
+        assert via_at(w, dep, "ZV3", as_of=a) == ["libz"], a
+    # a later release adds requires on libz, and a later scan runs it
+    expect(rel(w, "app", "1.2.0", 12, requires=[rq("libz", "1.0.0", "1.2.0")]), 201)
+    expect(w.scan(dep, {"app": "1.2.0", "libz": "1.0.0"}, 13), 200)
+    for a, want in ((3, ["libz"]), (5, ["libz"]), (11, ["libz"]), (12, ["libz"]), (13, ["app"])):
+        assert via_at(w, dep, "ZV3", as_of=a) == want, a
+    # a late scan at day 11 running the new release changes days 11 and 12 only
+    expect(w.scan(dep, {"app": "1.2.0", "libz": "1.0.0"}, 11), 200)
+    for a, want in ((3, ["libz"]), (10, ["libz"]), (11, ["app"]), (12, ["app"]), (13, ["app"])):
+        assert via_at(w, dep, "ZV3", as_of=a) == want, a
