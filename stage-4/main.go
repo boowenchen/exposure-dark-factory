@@ -204,6 +204,35 @@ type app struct {
 	viewCacheOrder        []string
 	viewCacheBytes        int
 	viewFlights           map[string]*viewFlight
+	asOfMemoMu            sync.Mutex
+	asOfMemoStore         *asOfMemoStore
+	asOfMemoBuilds        atomic.Uint64
+}
+
+const maxAsOfMemoBytes = 128 << 20
+
+type asOfMemoEntry struct {
+	rows    []exposure
+	summary summaryTotals
+	bytes   int
+}
+
+type asOfMemoItem struct {
+	day   int
+	entry *asOfMemoEntry
+}
+
+type asOfMemoFlight struct {
+	done  chan struct{}
+	entry *asOfMemoEntry
+}
+
+type asOfMemoStore struct {
+	mu      sync.Mutex
+	entries map[int]*list.Element
+	order   *list.List
+	flights map[int]*asOfMemoFlight
+	bytes   int
 }
 
 type knownWorld struct {
@@ -466,6 +495,175 @@ func (a *app) invalidateSummaryCache() {
 	a.summaryMu.Unlock()
 }
 
+func (a *app) sharedAsOfMemoStore() *asOfMemoStore {
+	a.asOfMemoMu.Lock()
+	defer a.asOfMemoMu.Unlock()
+	if a.asOfMemoStore == nil {
+		a.asOfMemoStore = &asOfMemoStore{
+			entries: make(map[int]*list.Element),
+			order:   list.New(),
+			flights: make(map[int]*asOfMemoFlight),
+		}
+	}
+	return a.asOfMemoStore
+}
+
+// memoizedAsOf returns immutable, sorted rows and the summary totals built from
+// the same historical view. Writes invalidate only days they can affect.
+func (a *app) memoizedAsOf(day int) *asOfMemoEntry {
+	store := a.sharedAsOfMemoStore()
+	store.mu.Lock()
+	if element := store.entries[day]; element != nil {
+		store.order.MoveToFront(element)
+		entry := element.Value.(asOfMemoItem).entry
+		store.mu.Unlock()
+		return entry
+	}
+	if flight := store.flights[day]; flight != nil {
+		store.mu.Unlock()
+		<-flight.done
+		return flight.entry
+	}
+	flight := &asOfMemoFlight{done: make(chan struct{})}
+	store.flights[day] = flight
+	store.mu.Unlock()
+
+	entry := a.buildAsOfMemo(day)
+	store.mu.Lock()
+	flight.entry = entry
+	if entry.bytes <= maxAsOfMemoBytes {
+		for store.bytes+entry.bytes > maxAsOfMemoBytes && store.order.Len() > 0 {
+			oldest := store.order.Back()
+			item := oldest.Value.(asOfMemoItem)
+			store.bytes -= item.entry.bytes
+			delete(store.entries, item.day)
+			store.order.Remove(oldest)
+		}
+		item := store.order.PushFront(asOfMemoItem{day: day, entry: entry})
+		store.entries[day] = item
+		store.bytes += entry.bytes
+	}
+	delete(store.flights, day)
+	close(flight.done)
+	store.mu.Unlock()
+	return entry
+}
+
+func (a *app) asOfMemoCached(day int) bool {
+	store := a.sharedAsOfMemoStore()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	return store.entries[day] != nil
+}
+
+func (a *app) buildAsOfMemo(day int) *asOfMemoEntry {
+	a.asOfMemoBuilds.Add(1)
+	rows := a.exposureIntervalsAt(day)
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].DeploymentID != rows[j].DeploymentID {
+			return rows[i].DeploymentID < rows[j].DeploymentID
+		}
+		return rows[i].AdvisoryID < rows[j].AdvisoryID
+	})
+	views := a.deploymentViewsAtBefore(day, ^uint64(0))
+	advisories := make(map[string]*advisory)
+	totals := summaryTotals{Open: len(rows)}
+	for i := range rows {
+		e := &rows[i]
+		adv, ok := advisories[e.AdvisoryID]
+		if !ok {
+			adv = a.advisoryAtBefore(e.AdvisoryID, day, ^uint64(0))
+			advisories[e.AdvisoryID] = adv
+		}
+		if adv == nil {
+			continue
+		}
+		fixBy := e.OpenedDay + severityDelay(adv.Severity)
+		accepted := a.acceptedUntilBefore(e.DeploymentID, e.AdvisoryID, day, ^uint64(0))
+		exploited := adv.Exploited != nil && *adv.Exploited <= day
+		if day > fixBy && accepted == nil {
+			totals.Overdue++
+		}
+		if exploited {
+			totals.Exploited++
+		}
+		if dep := views[e.DeploymentID]; dep != nil {
+			weight := dep.Criticality * adv.Severity
+			if accepted != nil {
+				weight = 0
+			}
+			if exploited {
+				weight *= 10
+			}
+			if day > fixBy && accepted == nil {
+				weight *= 5
+			}
+			totals.Risk += weight
+		}
+	}
+	// Include conservative per-row allowance for the exposure struct, slice
+	// storage, and the map/list bookkeeping owned by the bounded LRU.
+	entry := &asOfMemoEntry{rows: rows, summary: totals, bytes: 256 + len(rows)*256}
+	for _, row := range rows {
+		entry.bytes += len(row.DeploymentID) + len(row.AdvisoryID) + len(row.Ecosystem) + len(row.Package) + len(row.Version)
+	}
+	return entry
+}
+
+func (a *app) invalidateAsOfMemoFrom(day int) {
+	store := a.sharedAsOfMemoStore()
+	store.mu.Lock()
+	for cachedDay, element := range store.entries {
+		if cachedDay >= day {
+			item := element.Value.(asOfMemoItem)
+			store.bytes -= item.entry.bytes
+			delete(store.entries, cachedDay)
+			store.order.Remove(element)
+		}
+	}
+	store.mu.Unlock()
+}
+
+func (a *app) clearAsOfMemo() {
+	store := a.sharedAsOfMemoStore()
+	store.mu.Lock()
+	store.entries = make(map[int]*list.Element)
+	store.order.Init()
+	store.bytes = 0
+	store.mu.Unlock()
+}
+
+func minAsOfDayForWrite(typ string, body []byte) (int, bool) {
+	switch typ {
+	case "release", "yank", "advisory", "amendment", "withdrawal", "scan", "change":
+		var x dayBody
+		if json.Unmarshal(body, &x) != nil || x.Day < 0 {
+			return 0, true
+		}
+		return x.Day, true
+	case "acceptance":
+		var x acceptanceBody
+		if json.Unmarshal(body, &x) != nil || x.Day < 0 {
+			return 0, true
+		}
+		return x.Day, true
+	case "exploit":
+		var x exploitBody
+		if json.Unmarshal(body, &x) != nil || x.Day < 0 {
+			return 0, true
+		}
+		if x.Since != nil && *x.Since < x.Day {
+			return *x.Since, true
+		}
+		return x.Day, true
+	case "plan", "token", "freeze":
+		return 0, false
+	default:
+		// Unknown state-changing routes conservatively invalidate every day.
+		return 0, true
+	}
+}
+
 func packageKey(ecosystem, name string) string { return ecosystem + "/" + name }
 func splitPackageKey(key string) (string, string, bool) {
 	i := strings.IndexByte(key, '/')
@@ -654,6 +852,14 @@ func (a *app) serveSnapshotGET(w http.ResponseWriter, r *http.Request) {
 				day, dayErr := strconv.Atoi(asOfValues[0])
 				cutoff := a.knownCutoff(r)
 				if dayErr == nil && cutoff != ^uint64(0) && a.knownWorldCached(day, cutoff) {
+					needsSlot = false
+				}
+			}
+		} else if needsSlot && query.Has("as_of") && !query.Has("known") {
+			values := query["as_of"]
+			if len(values) == 1 && regexp.MustCompile(`^[0-9]+$`).MatchString(values[0]) {
+				day, dayErr := strconv.Atoi(values[0])
+				if dayErr == nil && day < a.s.Highest && day >= a.s.AsOfFloor && a.asOfMemoCached(day) {
 					needsSlot = false
 				}
 			}
@@ -1140,6 +1346,11 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		a.extendExposurePairDayIndex()
+		if response, ok := w.(*capture); ok && response.status >= 200 && response.status < 300 {
+			if day, changesExposureView := minAsOfDayForWrite(typ, body); changesExposureView {
+				a.invalidateAsOfMemoFrom(day)
+			}
+		}
 	}
 	if idemID != "" {
 		if c, ok := w.(*capture); ok {
@@ -1578,6 +1789,7 @@ func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 	a.s = n
 	a.rebuildHistoryIndexes()
 	a.invalidateSummaryCache()
+	a.clearAsOfMemo()
 	w.WriteHeader(204)
 }
 func (a *app) importState(w http.ResponseWriter, r *http.Request) {
@@ -1617,6 +1829,7 @@ func (a *app) importState(w http.ResponseWriter, r *http.Request) {
 	a.s = next
 	a.rebuildHistoryIndexes()
 	a.invalidateSummaryCache()
+	a.clearAsOfMemo()
 	w.WriteHeader(204)
 }
 
@@ -2911,7 +3124,7 @@ func (a *app) exposuresAtBefore(day int, cutoff uint64) []exposure {
 			}
 			return rows
 		}
-		return a.exposureIntervalsAt(day)
+		return a.memoizedAsOf(day).rows
 	}
 	return a.knownExposuresAtBefore(day, cutoff)
 }
@@ -3358,8 +3571,20 @@ func (a *app) getExposures(w http.ResponseWriter, r *http.Request, c caller) {
 	} else {
 		source = a.exposuresAtBefore(day, cutoff)
 	}
-	rows := make([]exposure, 0, len(source))
-	for _, e := range source {
+	sortedMemo := asOf != nil && cutoff == ^uint64(0) && day < a.s.Highest
+	capacity := limit + 1
+	if len(source) < capacity {
+		capacity = len(source)
+	}
+	rows := make([]exposure, 0, capacity)
+	start := 0
+	if sortedMemo && after != "" {
+		start = sort.Search(len(source), func(i int) bool {
+			return source[i].DeploymentID > afterDeployment || source[i].DeploymentID == afterDeployment && source[i].AdvisoryID > afterAdvisory
+		})
+	}
+	for i := start; i < len(source); i++ {
+		e := source[i]
 		if ecosystemFilter != "" && ecosystemField(e.Ecosystem) != ecosystemFilter {
 			continue
 		}
@@ -3374,13 +3599,18 @@ func (a *app) getExposures(w http.ResponseWriter, r *http.Request, c caller) {
 			continue
 		}
 		rows = append(rows, e)
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].DeploymentID != rows[j].DeploymentID {
-			return rows[i].DeploymentID < rows[j].DeploymentID
+		if sortedMemo && len(rows) > limit {
+			break
 		}
-		return rows[i].AdvisoryID < rows[j].AdvisoryID
-	})
+	}
+	if !sortedMemo {
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].DeploymentID != rows[j].DeploymentID {
+				return rows[i].DeploymentID < rows[j].DeploymentID
+			}
+			return rows[i].AdvisoryID < rows[j].AdvisoryID
+		})
+	}
 	hasMore := len(rows) > limit
 	if hasMore {
 		rows = rows[:limit]
@@ -3434,6 +3664,11 @@ func (a *app) summary(w http.ResponseWriter, r *http.Request) {
 	}
 	if day >= a.s.Highest && cutoff == ^uint64(0) {
 		totals := a.currentSummary(day)
+		writeJSON(w, 200, map[string]any{"day": day, "open_exposures": totals.Open, "overdue": totals.Overdue, "exploited_open": totals.Exploited, "risk": totals.Risk})
+		return
+	}
+	if cutoff == ^uint64(0) {
+		totals := a.memoizedAsOf(day).summary
 		writeJSON(w, 200, map[string]any{"day": day, "open_exposures": totals.Open, "overdue": totals.Overdue, "exploited_open": totals.Exploited, "risk": totals.Risk})
 		return
 	}

@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1045,6 +1046,20 @@ func TestOptimizedExposureViewsMatchUnindexedReplayRandomHistories(t *testing.T)
 			if got := a.exposureIntervalsAt(day); !sameExposureRows(got, want) {
 				t.Fatalf("seed=%d as_of=%d optimized intervals differ from full replay\ngot=%+v\nwant=%+v", seed, day, got, want)
 			}
+			// Exercise the day memo against the unindexed replay oracle for every
+			// generated history, including days read around late and same-day events.
+			memo := a.memoizedAsOf(day)
+			wantMemo := referenceActiveRows(a, depIDs, advIDs, day, ^uint64(0))
+			if !sameMemoRows(memo.rows, wantMemo) {
+				t.Fatalf("seed=%d as_of=%d memoized rows differ from unindexed replay\ngot=%+v\nwant=%+v", seed, day, memo.rows, wantMemo)
+			}
+			if got, want := memo.summary, referenceAsOfSummary(a, wantMemo, day); got != want {
+				t.Fatalf("seed=%d as_of=%d memoized summary = %+v, want %+v", seed, day, got, want)
+			}
+			builds := a.asOfMemoBuilds.Load()
+			if again := a.memoizedAsOf(day); again != memo || a.asOfMemoBuilds.Load() != builds {
+				t.Fatalf("seed=%d as_of=%d memo hit rebuilt or replaced the cached entry", seed, day)
+			}
 			for cutoff := uint64(1); cutoff <= seq+1; cutoff++ {
 				want := referenceActiveRows(a, depIDs, advIDs, day, cutoff)
 				world := a.buildKnownWorld(day, cutoff)
@@ -1060,6 +1075,226 @@ func TestOptimizedExposureViewsMatchUnindexedReplayRandomHistories(t *testing.T)
 						t.Fatalf("seed=%d as_of=%d cutoff=%d deployment %s differs from partial-change replay", seed, day, cutoff, dep)
 					}
 				}
+			}
+		}
+	}
+}
+
+func referenceAsOfSummary(a *app, rows []exposure, day int) summaryTotals {
+	views := a.deploymentViewsAtBefore(day, ^uint64(0))
+	totals := summaryTotals{Open: len(rows)}
+	for _, e := range rows {
+		adv := a.advisoryAtBefore(e.AdvisoryID, day, ^uint64(0))
+		if adv == nil {
+			continue
+		}
+		fixBy := e.OpenedDay + severityDelay(adv.Severity)
+		accepted := a.acceptedUntilBefore(e.DeploymentID, e.AdvisoryID, day, ^uint64(0))
+		exploited := adv.Exploited != nil && *adv.Exploited <= day
+		if day > fixBy && accepted == nil {
+			totals.Overdue++
+		}
+		if exploited {
+			totals.Exploited++
+		}
+		if dep := views[e.DeploymentID]; dep != nil {
+			weight := dep.Criticality * adv.Severity
+			if accepted != nil {
+				weight = 0
+			}
+			if exploited {
+				weight *= 10
+			}
+			if day > fixBy && accepted == nil {
+				weight *= 5
+			}
+			totals.Risk += weight
+		}
+	}
+	return totals
+}
+
+func TestAsOfMemoInvalidationBoundaries(t *testing.T) {
+	const day = 20
+	tests := []struct {
+		name string
+		typ  string
+		body string
+		want int
+		ok   bool
+	}{
+		{"release", "release", `{"day":20}`, day, true},
+		{"yank", "yank", `{"day":20}`, day, true},
+		{"publish", "advisory", `{"day":20}`, day, true},
+		{"amendment", "amendment", `{"day":20}`, day, true},
+		{"withdrawal", "withdrawal", `{"day":20}`, day, true},
+		{"scan", "scan", `{"day":20}`, day, true},
+		{"deployment change", "change", `{"day":20}`, day, true},
+		{"acceptance from day", "acceptance", `{"day":20}`, day, true},
+		{"flag", "exploit", `{"day":20}`, day, true},
+		{"flag since", "exploit", `{"day":20,"since":16}`, 16, true},
+		{"plan", "plan", `{"day":20}`, 0, false},
+		{"token", "token", `{"day":20}`, 0, false},
+		{"freeze", "freeze", `{"day":20}`, 0, false},
+		{"malformed exposure write", "scan", `{"day":"bad"}`, 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := minAsOfDayForWrite(tt.typ, []byte(tt.body))
+			if got != tt.want || ok != tt.ok {
+				t.Fatalf("minAsOfDayForWrite(%s) = (%d, %t), want (%d, %t)", tt.typ, got, ok, tt.want, tt.ok)
+			}
+		})
+	}
+
+	// Inclusive invalidation must preserve the day before a write's earliest
+	// effect and evict that day and every later one.
+	for _, earliest := range []int{day, day - 14, day - 4, 0} {
+		a := &app{s: emptyState()}
+		store := a.sharedAsOfMemoStore()
+		for _, d := range []int{0, day - 15, day - 1, day, day + 1} {
+			entry := &asOfMemoEntry{bytes: 10}
+			element := store.order.PushFront(asOfMemoItem{day: d, entry: entry})
+			store.entries[d] = element
+			store.bytes += entry.bytes
+		}
+		a.invalidateAsOfMemoFrom(earliest)
+		for cachedDay := range store.entries {
+			if cachedDay >= earliest {
+				t.Fatalf("invalidateFrom(%d) retained cached day %d", earliest, cachedDay)
+			}
+		}
+		for _, cachedDay := range []int{day - 1, day - 15} {
+			if cachedDay < earliest && store.entries[cachedDay] == nil {
+				t.Fatalf("invalidateFrom(%d) evicted unaffected day %d", earliest, cachedDay)
+			}
+		}
+	}
+}
+
+func TestAsOfMemoSingleflightAndWholesaleClear(t *testing.T) {
+	a := &app{s: emptyState()}
+	a.s.Highest = 10
+	const readers = 32
+	start := make(chan struct{})
+	entries := make([]*asOfMemoEntry, readers)
+	var wg sync.WaitGroup
+	for i := range entries {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			entries[i] = a.memoizedAsOf(4)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if a.asOfMemoBuilds.Load() != 1 {
+		t.Fatalf("concurrent same-day reads built %d entries, want 1", a.asOfMemoBuilds.Load())
+	}
+	for i := 1; i < len(entries); i++ {
+		if entries[i] != entries[0] {
+			t.Fatalf("reader %d received a different immutable entry", i)
+		}
+	}
+	a.clearAsOfMemo()
+	if store := a.sharedAsOfMemoStore(); len(store.entries) != 0 || store.bytes != 0 || store.order.Len() != 0 {
+		t.Fatalf("wholesale clear left memo state: entries=%d bytes=%d order=%d", len(store.entries), store.bytes, store.order.Len())
+	}
+}
+
+func TestAsOfMemoInvalidationAgainstWritesAtDayBoundaries(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[{"team_id":"t1","token":"teamtoken"}],"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":2,"windows":[0,1,2,3,4,5,6]}],"feed_token":"feedtoken","scanner_token":"scantoken","ops_token":"opstoken"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+	}
+	feed := http.Header{"Authorization": []string{"Bearer feedtoken"}}
+	scanner := http.Header{"Authorization": []string{"Bearer scantoken"}}
+	ops := http.Header{"Authorization": []string{"Bearer opstoken"}}
+	post := func(path, key, body string, headers http.Header) {
+		t.Helper()
+		h := headers.Clone()
+		h.Set("Idempotency-Key", key)
+		if got := requestApp(t, a, "POST", path, h, body); got.Code < 200 || got.Code >= 300 {
+			t.Fatalf("POST %s: %d %s", path, got.Code, got.Body.String())
+		}
+	}
+	post("/releases", "base-release", `{"ecosystem":"heron","package":"libz","version":"1.0.0","day":0}`, feed)
+	post("/advisories", "base-advisory", `{"ecosystem":"heron","advisory_id":"A1","package":"libz","ranges":[{"introduced":null,"fixed":"2.0.0"}],"severity":60,"likelihood":100,"day":0}`, feed)
+	post("/deployments/d1/scans", "base-scan", `{"day":1,"packages":[{"ecosystem":"heron","package":"libz","version":"1.0.0"}]}`, scanner)
+	// Advance the accepted day without changing an exposure view, then prime
+	// entries on both sides of each later write's effective day.
+	post("/tokens", "advance-day", `{"role":"scanner","token":"scanner2","day":20}`, ops)
+	scanner = http.Header{"Authorization": []string{"Bearer scanner2"}}
+
+	const day = 20
+	boundaryDays := []int{5, 6, 7, 15, 16, 17, 19, 20, 21}
+	checkMemo := func() {
+		t.Helper()
+		for _, viewDay := range boundaryDays {
+			got := a.memoizedAsOf(viewDay)
+			wantRows := referenceActiveRows(a, []string{"d1"}, []string{"A1", "A2"}, viewDay, ^uint64(0))
+			if !sameMemoRows(got.rows, wantRows) {
+				t.Fatalf("as_of=%d memo rows differ after write\ngot=%+v\nwant=%+v", viewDay, got.rows, wantRows)
+			}
+			if want := referenceAsOfSummary(a, wantRows, viewDay); got.summary != want {
+				t.Fatalf("as_of=%d memo summary = %+v after write, want %+v", viewDay, got.summary, want)
+			}
+		}
+	}
+	writes := []struct {
+		name string
+		path string
+		key  string
+		body string
+		head http.Header
+		min  int
+	}{
+		{"release", "/releases", "later-release", `{"ecosystem":"heron","package":"libz","version":"1.2.0","day":20}`, feed, 20},
+		{"yank", "/yanks", "later-yank", `{"ecosystem":"heron","package":"libz","version":"1.2.0","day":20}`, feed, 20},
+		{"publish", "/advisories", "publish-a2", `{"ecosystem":"heron","advisory_id":"A2","package":"libz","ranges":[{"introduced":null,"fixed":"2.0.0"}],"severity":70,"likelihood":100,"day":20}`, feed, 20},
+		{"amendment", "/advisories/A1/amendments", "amend-a1", `{"day":20,"severity":80}`, feed, 20},
+		{"withdrawal", "/advisories/A2/withdrawal", "withdraw-a2", `{"day":20}`, feed, 20},
+		{"late scan at floor", "/deployments/d1/scans", "late-scan", `{"day":6,"packages":[{"ecosystem":"heron","package":"libz","version":"1.0.0"}]}`, scanner, 6},
+		{"deployment change", "/deployments/d1/changes", "change-d1", `{"day":20,"criticality":5}`, ops, 20},
+		{"acceptance", "/acceptances", "accept-a1", `{"deployment_id":"d1","advisory_id":"A1","until":25,"day":20}`, ops, 20},
+		{"flag since", "/advisories/A1/exploited", "exploit-a1", `{"day":20,"since":16}`, feed, 16},
+	}
+	for _, write := range writes {
+		before := make(map[int]*asOfMemoEntry, len(boundaryDays))
+		for _, viewDay := range boundaryDays {
+			before[viewDay] = a.memoizedAsOf(viewDay)
+		}
+		post(write.path, write.key, write.body, write.head)
+		store := a.sharedAsOfMemoStore()
+		store.mu.Lock()
+		for _, viewDay := range boundaryDays {
+			_, present := store.entries[viewDay]
+			if viewDay >= write.min && present {
+				store.mu.Unlock()
+				t.Fatalf("write %s retained affected day %d", write.name, viewDay)
+			}
+			if viewDay < write.min && present && store.entries[viewDay].Value.(asOfMemoItem).entry != before[viewDay] {
+				store.mu.Unlock()
+				t.Fatalf("write %s replaced unaffected day %d", write.name, viewDay)
+			}
+		}
+		store.mu.Unlock()
+		checkMemo()
+	}
+	// Day 21 is now accepted and the API can read all d-1, d, and d+1 cases.
+	post("/tokens", "advance-day-21", `{"role":"feed","token":"feed2","day":21}`, ops)
+	ops = http.Header{"Authorization": []string{"Bearer opstoken"}}
+	for _, viewDay := range []int{day - 1, day, day + 1, day - 14, day - 13, 15, 16, 17} {
+		for _, endpoint := range []string{"/summary", "/exposures"} {
+			path := fmt.Sprintf("%s?as_of=%d&limit=500", endpoint, viewDay)
+			if got := requestApp(t, a, "GET", path, ops, ""); got.Code != 200 {
+				t.Fatalf("GET %s: %d %s", path, got.Code, got.Body.String())
 			}
 		}
 	}
@@ -1082,6 +1317,21 @@ func referenceActiveRows(a *app, depIDs, advIDs []string, day int, cutoff uint64
 		}
 	}
 	return rows
+}
+
+func sameMemoRows(left, right []exposure) bool {
+	normalize := func(rows []exposure) {
+		for i := range rows {
+			rows[i].ClosedDay = nil
+			rows[i].FixBy = 0 // historical output derives this from the day's advisory version.
+			rows[i].AcceptedUntil = nil
+		}
+	}
+	left = append([]exposure(nil), left...)
+	right = append([]exposure(nil), right...)
+	normalize(left)
+	normalize(right)
+	return sameExposureRows(left, right)
 }
 
 func referenceIntervalsAt(a *app, day int) []exposure {
