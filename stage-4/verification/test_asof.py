@@ -217,7 +217,7 @@ def test_as_of_unaffected_by_idempotent_replays_and_refusals():
     r1 = w.ops.post("/plans", body, k=k)
     r2 = w.ops.post("/plans", body, k=k)
     assert r1.status_code == r2.status_code == 409 and r1.json() == r2.json()   # day 9 already planned
-    expect(w.scan("d1", {"libz": "1.0.0"}, day=1), 409, "stale_time")
+    expect(w.release("libz", "7.7.7", 1), 409, "stale_time")      # stage 4: a scan 8 days late is accepted, other requests are not
     expect(w.scan("d1", {"nope": "1.0.0"}, day=9), 409, "unknown_release")
     after = {a: (sm(w, a), w.ops.get("/exposures", params={"as_of": a}).json()) for a in range(10)}
     assert before == after
