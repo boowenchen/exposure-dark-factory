@@ -12,6 +12,17 @@ defaults to `/data`; mount a persistent volume there. Check readiness with `GET 
 For a local binary run, set `DATA_DIR` to a writable directory and `PORT` to the desired
 port, for example: `DATA_DIR=./data PORT=8080 go run .`.
 
+Runtime environment variables:
+
+- `PORT` selects the HTTP listen port (default `8080`).
+- `DATA_DIR` selects the durable state directory (default `/data`).
+- `PLAN_TIMING=1` enables per-request plan input, policy `Plan`, `Check`, and `Baseline`
+  timing logs for profiling. Leave it unset for normal operation.
+
+The process also applies an internal 1.5 GiB Go memory limit and a 50% GC target; these
+are not environment-configurable. `POLICY_VOLUME` and `POLICY_VOLUME_DAYS` are opt-in
+test settings for the policy volume test, not service runtime settings.
+
 Plan policy calls are synchronous. The service keeps the `Plan` result when `Check` passes or
 returns `policy.ErrUndecided`; it uses `Baseline` only if `Check` reports a real rule violation.
 There is no service-side cancellation deadline, so request latency depends on the policy's own
