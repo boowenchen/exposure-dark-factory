@@ -76,6 +76,16 @@ def _summary(self, p):
 World.summary_ = _summary
 
 
+def check_all_days(w, m, ctx):
+    """read every past day's plain as_of view (warms any per-day memo), then the model must still agree after later writes"""
+    for a in range(0, m.highest + 1):
+        want = m.public_rows(a)
+        r = w.ops.get("/exposures", params={"as_of": a, "limit": 500})
+        assert r.status_code == 200, (ctx, a, r.text)
+        assert r.json()["exposures"] == want[:500], (ctx, "as_of", a)
+        assert w.summary_({"as_of": a}) == m.summary(a), (ctx, "summary as_of", a)
+
+
 def run(seed, steps=70, late_share=0.25):
     rng = random.Random(seed)
     w = World()
@@ -172,6 +182,8 @@ def run(seed, steps=70, late_share=0.25):
             check(r, m.release("pad", f"{s}.0.0", d), "stale", s)
         if s % 5 == 4:
             check_views(w, m, rng, ctx(s, "views"))
+        if s % int(os.environ.get("WATCH_EVERY", "1")) == 0:
+            check_all_days(w, m, ctx(s, "all days"))
     check_views(w, m, rng, ctx(steps, "final"))
     return w, m
 
