@@ -1,17 +1,26 @@
-"""Bench: play seeded stage-3 quarters against an in-process model of the service whose plans
-come from the Go policy (bench/plancli), and compare quarter loss (stage-1 spec §11).
+"""Bench: play seeded stage-4 quarters against an in-process model of the service whose plans
+come from the Go policy (bench/plancli), and compare quarter loss (stage-1 spec §11 with the
+stage-4 changes: severity of the day, accepted exposures weigh 0).
 
 The world simulator is imported read-only from the released stage folder (EXPOSURE_RELEASED,
-default /srv/df/released/stage-3); nothing of it is copied here. The model service implements
-only what quarter play needs: releases, yanks, advisories, exploit flags, scans, changes,
-tokens, freezes, plans and the exposure list. Versions are ordered with the world's own
+default /srv/df/released/stage-4); nothing of it is copied here. The model service implements
+only what quarter play needs: releases, yanks, advisories with amendments, withdrawals and
+late exploit flags (`since`), scans (a late scan does not change what a deployment runs now),
+changes, tokens, freezes, acceptances and plans. Versions are ordered with the world's own
 `order` (a measuring device, independent of the product's version package) and handed to the
 policy as per-package ranks, as the product does.
 
-    python3 bench/sim.py --seeds 1-5 --policies "baseline;plan" [--size default|largest]
-        [--profile standard|shared|staggered]
+The open exposures (opened_day, fix_by, accepted_until under the stage-4 moment model) are
+not re-derived here: the model reads them from the world's own account of what the service
+should show (`World.rows_at`), so the bench measures the policy on exactly the exposures a
+correct service would hand it. `bench/e2e.py` measures the real product, whose loss should
+equal this model's `plan` loss.
 
-Releases carry `requires`; their bounds are ranked in the required package's ranks.
+    python3 bench/sim.py --seeds 1-5 --policies "baseline;plan" [--size default|largest]
+        [--profile standard|shared|staggered|interrupted]
+
+A policy name may carry JSON params: `plan:{"ignore_acceptance": true}` hands the policy no
+`accepted_until` (the stage-3 behaviour) to measure what acceptance handling is worth.
 """
 from __future__ import annotations
 
@@ -24,8 +33,8 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.environ.get("EXPOSURE_RELEASED", "/srv/df/released/stage-3"))
-import world_3 as world  # noqa: E402  pylint: disable=wrong-import-position
+sys.path.insert(0, os.environ.get("EXPOSURE_RELEASED", "/srv/df/released/stage-4"))
+import world_4 as world  # noqa: E402  pylint: disable=wrong-import-position
 
 HERE = pathlib.Path(__file__).resolve().parent
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
@@ -85,29 +94,13 @@ class Model:  # pylint: disable=too-many-instance-attributes
         self.freezes: dict[str, list] = {}           # dep -> [(from, until)]
         self.advisories: dict[str, dict] = {}
         self.by_pkg: dict[str, list] = {}
-        self.open: dict[tuple, dict] = {}
+        self.scan_at: dict[str, int] = {}            # dep -> day of its latest scan
+        self.acceptances = 0
+        self.world = None                            # set once the World is built
         self.day = 0
 
     def close(self):
         pass
-
-    # ---- exposures ----
-    def refresh(self, dep: str, day: int) -> None:
-        held = {}
-        for key, v in self.running[dep].items():
-            eco = key.split("/")[0]
-            for aid in self.by_pkg.get(key, ()):
-                if world.inside(eco, v, self.advisories[aid]["ranges"]):
-                    held[aid] = (key, v)
-        for k in [k for k in self.open if k[0] == dep and k[1] not in held]:
-            del self.open[k]
-        for aid, (key, v) in held.items():
-            e = self.open.get((dep, aid))
-            if e:
-                e["version"] = v
-            else:
-                self.open[(dep, aid)] = {"key": key, "version": v, "opened_day": day,
-                                         "fix_by": fix_by(day, self.advisories[aid]["severity"])}
 
     # ---- HTTP surface used by world.World ----
     def post(self, path: str, token: str, body: dict, key: str):  # pylint: disable=unused-argument
@@ -134,16 +127,26 @@ class Model:  # pylint: disable=too-many-instance-attributes
             adv = {**body, "key": k, "published_day": day, "exploited_day": None}
             self.advisories[body["advisory_id"]] = adv
             self.by_pkg.setdefault(k, []).append(body["advisory_id"])
-            for dep, pk in self.running.items():
-                if k in pk:
-                    self.refresh(dep, day)
             return 201, {"advisory": adv}
         if parts[0] == "advisories" and parts[2] == "exploited":
-            self.advisories[parts[1]]["exploited_day"] = day
+            self.advisories[parts[1]]["exploited_day"] = body.get("since", day)
             return 200, {"advisory": self.advisories[parts[1]]}
+        if parts[0] == "advisories" and parts[2] == "amendments":
+            self.advisories[parts[1]].update(
+                {f: body[f] for f in ("ranges", "severity") if f in body})
+            return 200, {"advisory": self.advisories[parts[1]]}
+        if parts[0] == "advisories" and parts[2] == "withdrawal":
+            gone = self.advisories.pop(parts[1])
+            self.by_pkg[gone["key"]].remove(parts[1])
+            return 200, {"advisory": {**gone, "withdrawn_day": day}}
+        if parts == ["acceptances"]:
+            self.acceptances += 1
+            return 201, {"acceptance": {k: body[k] for k in ("deployment_id", "advisory_id",
+                                                              "until")} | {"from": day}}
         if parts[0] == "deployments" and parts[2] == "scans":
-            self.running[parts[1]] = {key_of(p): p["version"] for p in body["packages"]}
-            self.refresh(parts[1], day)
+            if day >= self.scan_at.get(parts[1], -1):   # a late scan changes only the past
+                self.scan_at[parts[1]] = day
+                self.running[parts[1]] = {key_of(p): p["version"] for p in body["packages"]}
             return 200, {"deployment": {}}
         if parts[0] == "deployments" and parts[2] == "changes":
             for k in ("criticality", "windows"):
@@ -219,8 +222,11 @@ class Model:  # pylint: disable=too-many-instance-attributes
                                                  "exploited_day")}}
                            for a in self.advisories.values()],
             "releases": rel_rows,
-            "exposures": [{"deployment_id": d, "advisory_id": a, "opened_day": e["opened_day"],
-                           "fix_by": e["fix_by"]} for (d, a), e in self.open.items()],
+            "exposures": [{"deployment_id": e["deployment_id"], "advisory_id": e["advisory_id"],
+                           "opened_day": e["opened_day"], "fix_by": e["fix_by"],
+                           "accepted_until": None if self.extra.get("ignore_acceptance")
+                           else e["accepted_until"]}
+                          for e in self.world.rows_at(day)],
         }
         answer = self.planner.ask(request)
         if answer.get("error"):
@@ -244,18 +250,8 @@ class Model:  # pylint: disable=too-many-instance-attributes
 
     def get(self, path: str, token: str, **params):  # pylint: disable=unused-argument
         self.calls += 1
-        assert path == "/exposures", path
-        rows, via = [], {}
-        for (d, a), e in sorted(self.open.items()):
-            if d not in via:
-                via[d] = world.tops(self.running[d], self.needs)
-            eco, name = e["key"].split("/")
-            rows.append({"deployment_id": d, "advisory_id": a, "ecosystem": eco, "package": name,
-                         "version": e["version"], "opened_day": e["opened_day"],
-                         "fix_by": e["fix_by"],
-                         "exploited": self.advisories[a]["exploited_day"] is not None,
-                         "overdue": self.day > e["fix_by"], "via": via[d][e["key"]]})
-        return {"exposures": rows, "has_more": False}
+        assert path == "/exposures" and not {"as_of", "known"} & set(params), (path, params)
+        return {"exposures": self.world.rows_at(self.world.accepted), "has_more": False}
 
 
 def seeds(text: str) -> list[int]:
@@ -287,6 +283,7 @@ def main() -> None:
                           else json.loads(args.extra))
             started = time.monotonic()
             played = world.World(quarter, model)
+            model.world = played
             try:
                 played.play()
                 loss = played.result.loss
@@ -302,6 +299,7 @@ def main() -> None:
                            "budget_hit_days": model.budget_hits,
                            "full_days": f"{full}/{len(model.slot_use)}",
                            "upgrades": sum(n for _, _, n in model.slot_use),
+                           "acceptances": model.acceptances,
                            "invalid": model.check_failures[:3]}
         results.append(row)
         print(json.dumps(row), flush=True)
