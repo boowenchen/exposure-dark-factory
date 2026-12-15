@@ -477,6 +477,7 @@ func (a *app) snapshotForRead(full bool) (*app, uint64, error) {
 			return snapshot, generation, nil
 		}
 		var snapshot *app
+		var err error
 		if full {
 			stateCopy := a.s
 			stateCopy.ExposureHistory = a.exposureHistoryRows()
@@ -498,8 +499,12 @@ func (a *app) snapshotForRead(full bool) (*app, uint64, error) {
 			snapshot = &app{s: state}
 			snapshot.rebuildHistoryIndexes()
 		} else {
-			snapshot = a.compactReadSnapshot()
+			snapshot, err = a.compactReadSnapshot()
 			a.mu.RUnlock()
+			if err != nil {
+				a.readSnapshotMu.Unlock()
+				return nil, 0, err
+			}
 		}
 		a.readSnapshot = snapshot
 		a.readSnapshotSeq = generation
@@ -509,7 +514,10 @@ func (a *app) snapshotForRead(full bool) (*app, uint64, error) {
 	}
 }
 
-func (a *app) compactReadSnapshot() *app {
+func (a *app) compactReadSnapshot() (*app, error) {
+	if a.compactSnapshotSizeEstimate() > maxReadSnapshotBytes {
+		return nil, errors.New("read snapshot exceeds memory limit")
+	}
 	s := emptyState()
 	s.Highest, s.AsOfFloor, s.ScanFloor = a.s.Highest, a.s.AsOfFloor, a.s.ScanFloor
 	s.MomentSequence = a.s.MomentSequence
@@ -588,7 +596,34 @@ func (a *app) compactReadSnapshot() *app {
 	if snapshot.scansByDeployment == nil || snapshot.scansByPackage == nil || snapshot.advisoriesByPkg == nil || snapshot.deploymentsByPkg == nil {
 		snapshot.rebuildHistoryIndexes()
 	}
-	return snapshot
+	return snapshot, nil
+}
+
+func (a *app) compactSnapshotSizeEstimate() int64 {
+	n := int64(1024 + len(a.s.Tokens)*96 + len(a.s.Deployments)*256 + len(a.s.Advisories)*512 + len(a.s.Exposures)*160)
+	n += int64(len(a.s.Scans)*32 + len(a.s.Changes)*64 + len(a.s.ReleaseRecords)*32 + len(a.s.Acceptances)*48 + len(a.s.KnownEvents)*24)
+	for _, d := range a.s.Deployments {
+		n += int64(len(d.Packages)*96 + len(d.Windows)*8)
+	}
+	for _, adv := range a.s.Advisories {
+		n += int64(len(adv.RangeJSON)*48 + len(adv.InitialRanges)*48 + len(adv.Amendments)*96)
+		for _, am := range adv.Amendments {
+			n += int64(len(am.Ranges) * 48)
+		}
+	}
+	for _, indexes := range a.scansByDeployment {
+		n += int64(len(indexes) * 16)
+	}
+	for _, indexes := range a.scansByPackage {
+		n += int64(len(indexes) * 24)
+	}
+	for _, deployments := range a.deploymentsByPkg {
+		n += int64(64 + len(deployments)*32)
+	}
+	for _, rows := range a.exposureHistoryByPair {
+		n += int64(64 + len(rows)*128)
+	}
+	return n
 }
 
 func cloneIndex[K comparable, V any](source map[K][]V) map[K][]V {
