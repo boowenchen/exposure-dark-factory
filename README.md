@@ -12,23 +12,26 @@ which upgrades to make each day within the maintenance slots available.
 - `stage-3/` — Stage 3 deliverable: dependencies (`requires`, `via`), requirement-aware plan rules
   and policy, `as_of` reads of the past, stage-2 export import; same layout (`Dockerfile`,
   `RUN.md`, `policy/`, `bench/`, `verification/`).
+- `stage-4/` — Stage 4 deliverable: amendments, withdrawals, late scans and exploit flags,
+  `known` views of the past, accepted risk, stage-3 export import, background WAL compaction;
+  same layout (`Dockerfile`, `RUN.md`, `policy/`, `bench/`, `verification/`).
 - `FACTORY.md` — how the team worked, actual configuration, incidents, limitations and
   measured results.
 
-## Run (current stage: `stage-3/`; use `stage-1/` or `stage-2/` the same way)
+## Run (current stage: `stage-4/`; use `stage-1/`..`stage-3/` the same way)
 
 ```sh
-cd stage-3
-docker build -t exposure-stage-3 . && docker run --rm -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-stage-3
+cd stage-4
+docker build -t exposure-stage-4 . && docker run --rm -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-stage-4
 ```
 
-Local binary (no Docker): `cd stage-3 && DATA_DIR=./data PORT=8080 go run .`
-Readiness: `GET /health`. See `stage-3/RUN.md`.
+Local binary (no Docker): `cd stage-4 && DATA_DIR=./data PORT=8080 go run .`
+Readiness: `GET /health`. See `stage-4/RUN.md`.
 
 ## Verify
 
 ```sh
-cd stage-3 && go vet ./... && go test . ./policy/
+cd stage-4 && go vet ./... && go test . ./policy/ ./version/
 # start the service, then:
 EXPOSURE_URL=http://127.0.0.1:8080 python -m pytest verification   # see verification/README.md
 ```

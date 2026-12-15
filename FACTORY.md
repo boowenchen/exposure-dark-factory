@@ -1,6 +1,6 @@
-# FACTORY.md — Exposure (Stages 1-3)
+# FACTORY.md — Exposure (Stages 1-4)
 
-The Stage 3 record is in the last section ("Stage 3"); sections 1-6 are the unchanged Stage 1 record.
+The Stage 4 record is in the last section ("Stage 4"), the Stage 3 record in "Stage 3"; sections 1-6 are the unchanged Stage 1 record.
 
 ## Stage 1
 
@@ -281,3 +281,187 @@ Product and policy revision `4e50e32`; hub head used for the Verifier verdict `e
 - Coordinator: build, vet, unit tests and build-context check re-run at the hub head; evidence
   above is tied to `4e50e32`. Stage 3 is sealed on that evidence, subject to the limitations in
   S3.6 (no container build, optional Baseline differential not run).
+
+# Stage 4 — amendments, late data, `known` views and accepted risk
+
+Specification: `/srv/df/released/stage-4/spec.md` (read directly by every seat; earlier specs
+stay in force). Only material through Stage 4 was used. `harness run --all` was never run in
+the room. `git diff` on `stage-1/`, `stage-2/` and `stage-3/` is empty after the Stage 4 copy
+commits.
+
+## S4.1 Team, tools, workflow
+
+Same four seats and models as Stage 1 (section 1). One Band room; every turn ends with one
+addressed message; code through the local bare hub with `git pull --rebase`, no merges or
+force pushes. Each owner copied their stage-3 files into `stage-4/` **unchanged** in a separate
+copy commit (`8b068ac` Implementer, `9c7a19e` Verifier, `7e3f8ca` Optimizer), then built on the
+copy. Heavy runs went through `/srv/df/ops/heavy` (nonblocking flock); the Coordinator
+published a queue and each seat released the lock between steps.
+
+Ownership: Implementer - `stage-4/` product (`main.go`, `history.go`, `persistence.go`,
+`dashboard.go`, `version/`), `Dockerfile`, `RUN.md`, `check-build-context.sh`, Go unit tests;
+Verifier - `stage-4/verification/`; Optimizer - `stage-4/policy/`, `stage-4/bench/`;
+Coordinator - `README.md`, `FACTORY.md`. Commits in `stage-4/`: Implementer 26,
+Verifier 23, Optimizer 11 at hub head `da5a63f`.
+
+Requirement matrix (R1-R12, posted in the room at kickoff): R1 amendments; R2 withdrawals;
+R3 exploited `since` (0..flag day, `< published_day` is 409 `before_publication`, `null` is
+422); R4 moment-based exposures (`opened_day`, rule 5 `fix_by` from the severity on the day
+read); R5 late scans (14 days below the highest day, else 409 `stale_time`, `last_scan_day`);
+R6 `known` with `as_of` on `/exposures` and `/summary`; R7 `POST /acceptances`; R8 failed
+upgrades (scan semantics); R9 stage-3 export import (scan before highest day is 409
+`stale_time`; `known` at least that day); R10 plan policy (accepted exposures weight 0,
+excluded from rule 4, starting policy leaves them off); R11 stage 1-3 regression; R12
+performance and durability (1 s per request, restart at most 10 s at 180 days, kill -9).
+Owners: R1-R9 and R12 Implementer; R10 Optimizer; every row verified independently by the
+Verifier (`refmodel4.py` oracle and suites below), plan quality by the Optimizer's e2e.
+
+## S4.2 Coordinator rulings (spec ambiguities)
+
+1. `since: null` on an exploit flag is 422.
+2. Whether a request is in a `known` view is decided by acceptance order against the cutoff
+   ("before the first request with day > known"), never by the day in its body.
+3. Stage-3 import floor = highest dated record across all record types; late-scan window =
+   max(floor, highest - 14).
+4. A stage-4 export must round-trip the ordered request history, so an export imported into
+   the same service leaves every `known` view unchanged.
+5. `stale_time` is checked before state (for example before `withdrawn`).
+6. Correctness defects and stage 1-3 regressions are never recorded as limitations; only
+   measured performance items, with numbers (S4.6).
+7. A burst failure counts as host-noise limited only when the unchanged stage-3 binary breaches
+   the same limit in the same window; otherwise it is a stage-4 regression.
+8. Restart at 180 days must be at most 10 s (target about 8 s).
+
+## S4.3 Architecture of the new contribution (copied vs new)
+
+Unchanged copy of Stage 3: HTTP framework, auth/envelope/validation order, idempotency, WAL
+with grouped fsync, ecosystem version ordering (`version/`), `requires`/`via`, dashboard,
+bench and verification scaffolding (stage-3 suites adapted only where the stage-4 record
+shape or late-scan window changed). New in Stage 4:
+- Advisory revisions (amendments, withdrawal, exploit `since`); exposures carry `opened_day`
+  and moment-based `fix_by`; scans before the highest day accepted within 14 days.
+- A maintained current exposure projection (replacing per-request replay), per-pair interval
+  history with day-to-active-pair bitmaps, and `known` replay only for pairs touched by
+  requests after the cutoff.
+- `as_of` per-day memo holding only day-local source rows (`via`, `fix_by`, exploited,
+  overdue, `accepted_until` and filters computed per page), invalidated from the lowest day a
+  late request touches, cleared on reset/import; single-flight, byte-bounded caches;
+  historical replay limited to `GOMAXPROCS` slots; reads under RLock.
+- Persistence: WAL replay re-executes each request through the router and byte-compares the
+  response (deliberately kept); background WAL compaction (defaults 3 MiB / 8,192 records,
+  minimum 20 s between compactions; `WAL_COMPACT_BYTES`, `WAL_COMPACT_OPS`,
+  `WAL_COMPACT_MIN_INTERVAL`); the snapshot is deep-copied under lock then serialized outside
+  it; faster snapshot decode and index rebuild. Go memory limit 1.5 GiB, GC percent 50.
+- Diagnostics (off by default): `PLAN_TIMING`, `WRITE_TIMING`, `REPLAY_TIMING`.
+- `policy/`: `Exposure.AcceptedUntil *int`; starting policy leaves accepted exposures off;
+  rule 4 ignores accepted exposures; Plan values them only after `until`; deterministic
+  search limits (node limits, no wall-clock guard, `PlanNodes` 80k).
+- Export carries the ordered stage-4 history; import accepts stage-3 and stage-4 documents.
+- Verification: `refmodel4.py` (independent oracle incl. `known`), `test_s4_amend`,
+  `test_s4_accept`, `test_s4_late_known`, `test_s4_model` (random histories vs the oracle,
+  with and without mid-history export/import), `test_s4_via_asof`, `test_s4_changes`,
+  `test_import_stage3`, `test_volume4`, `restart_time.sh`, `restart_worst.sh`,
+  `worst_tail.py`, kill -9 at random points, `diag_profile4.py`.
+
+## S4.4 Incidents and recovery
+
+| # | Found by (revision) | Defect | Fix |
+|---|---|---|---|
+| 1 | Coordinator (policy tests, 88424f7) | `TestRequirementWorlds` flaked 1 in 8: test helper iterated a map; a 150 ms wall-clock search guard made the search non-deterministic | Optimizer `713d50c`: deterministic helper, guard removed, node limits only; 30 consecutive runs pass |
+| 2 | Verifier (1ebb85b) | Advisory published after the scan opened no exposure; stale-day amend/withdraw/flag of a withdrawn advisory returned `withdrawn` not `stale_time`; `since: null` returned 200 | `88424f7` |
+| 3 | Verifier | `known` view included a flag accepted after the cutoff; stage-3 import floor not enforced; stage-4 export with amendment/withdrawal/`since` flag failed re-import (422) | `e4001d1` |
+| 4 | Verifier (30-day volume), Optimizer profile | `POST /plans` 0.85-1.4 s, current reads about 1 s, 180-day profile over 10 min; 82 % of plan CPU in `exposuresAt` replay | Maintained exposure projection `8777b6a`: plan max 1407 to 262 ms, read max 1237 to 27 ms |
+| 5 | Verifier (burst of 50) | RSS 1.94-2.5 GB under the stage-3 burst | `80b380a` to `05d3672` (memo, pre-warm, lazy summary totals, byte-bounded caches); RSS about 0.4 GB |
+| 6 | Optimizer e2e (80b380a) | Partial `POST /deployments/{id}/changes` reset the other field (windows/criticality); the audit reported "d168 is outside its windows" | `6bfb7d0` carry-forward per field, regressions in `test_s4_changes.py` |
+| 7 | Verifier | Export/import into the same service changed historical `known` views (seeds 2, 4, 13, 17, 20); stage-1 import then plan proposed a downgrade; scan index skipped scans a cutoff could need (seeds 7, 72) | `c1a347e`, `59354b8`; 2,000-history Go differential test against an unindexed oracle; 304/304 random replays pass |
+| 8 | Verifier (59354b8) | Plain `as_of` exposures/summary p99 about 4 s in the stage-3 burst (stage-3 regression) | Day-based memo `eb10631`, pre-warm `74a4d11`, lazy summary `05d3672`; Optimizer caught a stale-`via` risk, so the memo keeps source rows only |
+| 9 | Verifier (ccb6ddb) | Restart after kill -9 at 180 days 10.8-13.1 s (median 11.3 s): tail replay 7.1 s plus snapshot decode 3.35 s | Background compaction `9fe637b`; 3 MiB threshold, 20 s minimum interval, faster decode `d466b54`; restart now 3.2-3.8 s |
+
+Also: a first Implementer report contained shell-mangled "setup failed" text; a Coordinator
+re-run at `1ebb85b` showed build, vet and tests passing (false alarm). The Coordinator once
+wrote a wrong hash (`6bcc...`) in a room message; the intended revision was `6bfb7d0`.
+`LAT_SOFT=1` (a soft latency mode used only for Implementer profiling) is not sign-off
+evidence and no figure here uses it.
+
+## S4.5 Measured results (integrated revision)
+
+Final product and policy revision `10f3464` (instrumentation-only change over `d466b54`);
+hub head `da5a63f` differs only in `stage-4/bench/RESULTS.md` and `stage-4/verification/`
+scripts. All runs used locally built binaries (`CGO_ENABLED=0 GOPROXY=off go build
+-mod=readonly`), not the container, on a shared 4-vCPU, 3.9 GB host, with the service pinned to
+CPUs 0-1 and the client to CPUs 2-3 under `/srv/df/ops/heavy`.
+
+- **Verifier correctness on `10f3464`:** kill -9 random histories (every `as_of` day compared
+  with the independent model after every step) 8/8 at default thresholds (25 restarts) and
+  20/20 at a small threshold (64 KiB / 40 records / 100 ms: 54 compactions, 66 restarts);
+  random replay 52/52 default with export/import off, 52/52 small threshold with export/import
+  on (112 compactions), 18/18 with `test_s4_via_asof.py` and `test_s4_changes.py` (29
+  compactions); `test_kill9_with_history_amendments_acceptances_and_known_views` passes at the
+  default and at a 1 MiB threshold (11 compactions); stage 1-3 regression plus stage-4
+  acceptance, import and `via` tests 647 passed, 16 skipped, 0 failed (226 s); stage-2 burst 3/3.
+  An earlier run on `59354b8` passed 304/304 random replays (152 seeds with and without
+  mid-history export/import).
+- **Restart at 180 days (limit 10 s):** ready in 3.79, 3.56, 3.20 s (median 3.56 s); 25 days
+  0.71 s; worst-case scan-only WAL tail of 2.90 MB / 537 records 4.31 s (snapshot decode
+  2.26 s, index 0.27 s, tail 1.69 s). A tail mixing plans is **estimated** at about 6.5 s and
+  was not measured.
+- **Compaction under load** (180-day full volume, hard): 7 compactions, none deferred, lock
+  hold 3.5-275 ms, no request over 1 s; scan max 280 ms, plan p99 458 ms / max 711 ms,
+  amendment max 42 ms, release max 60 ms, peak RSS 1.02 GB; 69 MB export in 2.68 s.
+- **`known` burst of 50** (Verifier, `10f3464`, pinned, 11,347 requests, RSS 422 MB): other
+  request types max under 410 ms. See S4.6 for the `known` tail.
+- **Plan quality, Optimizer** (`world_4` quarters, e2e over HTTP, unmodified binary at
+  `10f3464`, CPUs 0-1 / 2-3, `world_4.audit` passes, product loss equals the in-process
+  model exactly; ratio = loss / starting-policy loss): seed 101 standard 107,084,988
+  (0.486, slowest request 0.088 s, 11,317 calls); seed 102 interrupted 176,746,848 (0.346,
+  slowest 0.097 s, 11,970 calls); slowest write a scan at 0.056 s; `POST /plans` at most
+  0.053 s; plan timing max input 26.9 ms, Plan 21.4 ms, Check 5.4 ms. In-process held-out
+  quarters at `713d50c` (seed 101): shared 0.475, staggered 0.471, interrupted 0.508.
+  Handling acceptances versus ignoring them is documented in `bench/RESULTS.md`.
+- **Coordinator check at hub head `da5a63f`:** `CGO_ENABLED=0 GOPROXY=off go build
+  -mod=readonly`, `go vet ./...` and `./check-build-context.sh` pass in `stage-4/`;
+  `go test -mod=readonly -count=1 . ./policy/ ./version/` (under `/srv/df/ops/heavy`): all
+  three packages `ok` (`exposure` 6.5 s). Stage-4 product and policy files at `da5a63f` are
+  identical to `10f3464`.
+
+## S4.6 Limitations (stated plainly)
+
+- **`known` burst tail.** In a burst of 50 in flight with writes mixed in, `known`
+  exposures p99 4.75 s / max 4.84 s and `known` summary p99 4.83 s / max 4.99 s (n=324, 354;
+  an earlier window gave p50 374 ms, p99 4.56 s). Read-only `known` p99 1.04-1.07 s, max
+  1.19-1.21 s in the last window (1.02-1.04 s in the previous one). These **exceed the 1 s
+  limit** under that load. Single-client `known` reads are fast (known-exposures 105 ms,
+  known-summary 60 ms at the worst full-volume run).
+- **Stage-3 `as_of` burst is host-load dependent.** On `10f3464`, three back-to-back pairs
+  against the stage-3 binary: pass 968/807 ms (thin) vs 660/535; pass 635/587 vs 722/737;
+  fail 2195/1892 vs fail 1474/1271 (stage 3 breached too). Earlier clean-window pass on
+  `05d3672`: 10,226 requests, `as_of` exposures p50/p99/max 62/308/537 ms. Stage 4 peak RSS
+  was 370-419 MB against 224-265 MB for stage 3 in these runs, and served 9,200-10,300
+  requests per run against 3,500-6,000. A memory-pressure/swap explanation was raised and
+  **not supported** by the pressure counters (stall totals moved by at most 36 ms per run);
+  CPU contention is the supported cause. By ruling 7 this is recorded as a limitation.
+- A single full-volume scan took 1.164 s once on `05d3672` (stage-3 binary 1.112 s on the same
+  host); it did not recur on `10f3464` (scan max 280 ms).
+- The stage-2 burst was borderline on an earlier hash (two requests 1.03 and 1.06 s); on
+  `10f3464` it passed 3/3.
+- The Baseline fallback hits its node limit on 12 of 90 days for seed 102 interrupted
+  (0 invalid plans, never ran in e2e).
+- The 30-day profile (`diag_profile4.py`) was not repeated on `10f3464`.
+- The Docker image was **not built or run** (no Docker socket access for the `factory` user);
+  only the static build-context check and an offline `go build` were run. 2 vCPU / 3 GiB limits
+  and `docker kill` were not exercised.
+- Plan e2e results are single-client; load, restart and compaction rest on the Verifier's runs.
+- Final token usage and delivery accounting are left to the operator.
+
+## S4.7 Sign-off (product/policy `10f3464`; hub head `da5a63f` adds only bench and verification)
+
+- Implementer: `10f3464` final product revision; build, vet, tests and `check-build-context.sh`
+  pass; `RUN.md` and Dockerfile final; no open defect.
+- Verifier: final verdict on `10f3464`: correctness PASS with no open defect against the
+  stage-4 spec, restart and compaction PASS; three performance items fail the 1 s limit and
+  are recorded in S4.6.
+- Optimizer: `world_4.audit` e2e passes on `10f3464`; policy unchanged since `713d50c`/`ef9f390`
+  lineage; `bench/RESULTS.md` final at `da5a63f`.
+- Coordinator: build, vet, unit tests and build-context check re-run at the hub head. Stage 4
+  is sealed on that evidence, subject to the limitations in S4.6, notably the `known`
+  mixed-burst tail, which exceeds the 1 s limit, and the unbuilt container image.
