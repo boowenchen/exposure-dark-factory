@@ -332,6 +332,74 @@ func TestWALSnapshotCompactsAndReplaysFollowingRecords(t *testing.T) {
 	}
 }
 
+func TestCompactionThresholdDefaultsAndOverrides(t *testing.T) {
+	keys := []string{"WAL_COMPACT_BYTES", "WAL_COMPACT_OPS", "WAL_COMPACT_MIN_INTERVAL"}
+	for _, key := range keys {
+		key := key
+		value, existed := os.LookupEnv(key)
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if existed {
+				_ = os.Setenv(key, value)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
+	}
+	bytesLimit, opsLimit, interval, err := compactionThresholds()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytesLimit != 3<<20 || opsLimit != 8192 || interval != 20*time.Second {
+		t.Fatalf("defaults = (%d, %d, %s), want (3 MiB, 8192, 20s)", bytesLimit, opsLimit, interval)
+	}
+	t.Setenv("WAL_COMPACT_BYTES", "4194304")
+	t.Setenv("WAL_COMPACT_OPS", "9000")
+	t.Setenv("WAL_COMPACT_MIN_INTERVAL", "1500ms")
+	bytesLimit, opsLimit, interval, err = compactionThresholds()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytesLimit != 4<<20 || opsLimit != 9000 || interval != 1500*time.Millisecond {
+		t.Fatalf("overrides = (%d, %d, %s), want (4 MiB, 9000, 1.5s)", bytesLimit, opsLimit, interval)
+	}
+}
+
+func TestCloneStoredStateIsIndependentOfLiveState(t *testing.T) {
+	from, closed := 4, 9
+	introduced := "1.2.0"
+	window := []int{2, 5}
+	s := emptyState()
+	s.Deployments["d1"] = &deployment{ID: "d1", Packages: map[string]string{"plain:libz": "1.2.0"}, Windows: []int{1}, LastScan: &from}
+	s.ReleaseRecords = []releaseRecord{{PackageKey: "plain:app", Version: "1.0.0", Requires: []requirementBody{{Package: "app", Range: requirementRange{Introduced: &introduced}}}}}
+	s.Advisories["A1"] = &advisory{ID: "A1", RangeJSON: []rangeJSON{{Introduced: &introduced}}, Amendments: []amendmentRecord{{Ranges: []rangeJSON{{Fixed: &introduced}}}}}
+	s.Exposures["d1/A1"] = exposure{DeploymentID: "d1", AdvisoryID: "A1", ClosedDay: &closed}
+	s.ExposureHistory = []exposure{{DeploymentID: "d1", AdvisoryID: "A1", AcceptedUntil: &closed}}
+	s.Scans = []scanRecord{{DeploymentID: "d1", Packages: map[string]string{"plain:libz": "1.2.0"}}}
+	s.Changes = []changeRecord{{DeploymentID: "d1", Windows: &window}}
+	s.Plans["4"] = json.RawMessage(`{"plan":{"day":4}}`)
+	s.Idempotency["k"] = idemRecord{Body: []byte(`{"ok":true}`)}
+
+	copy := cloneStoredState(s)
+	s.Deployments["d1"].Packages["plain:libz"] = "2.0.0"
+	*s.Deployments["d1"].LastScan = 7
+	*s.ReleaseRecords[0].Requires[0].Range.Introduced = "2.0.0"
+	*s.Advisories["A1"].RangeJSON[0].Introduced = "2.0.0"
+	*s.Advisories["A1"].Amendments[0].Ranges[0].Fixed = "2.0.0"
+	*s.Exposures["d1/A1"].ClosedDay = 12
+	*s.ExposureHistory[0].AcceptedUntil = 12
+	s.Scans[0].Packages["plain:libz"] = "2.0.0"
+	(*s.Changes[0].Windows)[0] = 8
+	s.Plans["4"][0] = '['
+	s.Idempotency["k"].Body[0] = '['
+
+	if copy.Deployments["d1"].Packages["plain:libz"] != "1.2.0" || *copy.Deployments["d1"].LastScan != 4 || *copy.ReleaseRecords[0].Requires[0].Range.Introduced != "1.2.0" || *copy.Advisories["A1"].RangeJSON[0].Introduced != "1.2.0" || *copy.Advisories["A1"].Amendments[0].Ranges[0].Fixed != "1.2.0" || *copy.Exposures["d1/A1"].ClosedDay != 9 || *copy.ExposureHistory[0].AcceptedUntil != 9 || copy.Scans[0].Packages["plain:libz"] != "1.2.0" || (*copy.Changes[0].Windows)[0] != 2 || string(copy.Plans["4"]) != `{"plan":{"day":4}}` || string(copy.Idempotency["k"].Body) != `{"ok":true}` {
+		t.Fatal("snapshot copy shares mutable maps, slices, or pointers with live state")
+	}
+}
+
 func TestBackgroundWALCompactionKeepsSnapshotAndSuffixRecoverable(t *testing.T) {
 	t.Setenv("WAL_COMPACT_BYTES", "1")
 	t.Setenv("WAL_COMPACT_OPS", "100000")
@@ -1623,7 +1691,8 @@ func TestCanonicalJSONPreservesArrayOrderAndValues(t *testing.T) {
 }
 
 func TestEcosystemRecordsYankPlanningAndFreeze(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	dir := t.TempDir()
+	a, err := openApp(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1709,6 +1778,20 @@ func TestEcosystemRecordsYankPlanningAndFreeze(t *testing.T) {
 	frozen := requestApp(t, a, "POST", "/plans", ph, `{"day":1,"slots":1}`)
 	if frozen.Code != 201 || strings.Contains(frozen.Body.String(), `"deployment_id":"dep1"`) {
 		t.Fatalf("frozen plan: %d %s", frozen.Code, frozen.Body.String())
+	}
+	if err := a.snapshotAndTruncate(); err != nil {
+		t.Fatalf("snapshot plans: %v", err)
+	}
+	if err := a.close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = openApp(dir)
+	if err != nil {
+		t.Fatalf("reload plans: %v", err)
+	}
+	ph.Set("Idempotency-Key", "plan-after-restart")
+	if got := requestApp(t, a, "POST", "/plans", ph, `{"day":0,"slots":1}`); got.Code != 409 {
+		t.Fatalf("persisted plan was not recognized after restart: %d %s", got.Code, got.Body.String())
 	}
 	exported := requestApp(t, a, "GET", "/_test/export", nil, "")
 	if exported.Code != 200 {

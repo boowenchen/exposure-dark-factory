@@ -13,17 +13,19 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	walMaxRecord        = 64 << 20
-	defaultSnapshotOps  = 16_384
-	defaultSnapshotSize = 8 << 20
-	groupDelay          = 2 * time.Millisecond
-	groupMax            = 64
+	walMaxRecord              = 64 << 20
+	defaultSnapshotOps        = 8_192
+	defaultSnapshotSize       = 3 << 20
+	defaultCompactMinInterval = 20 * time.Second
+	groupDelay                = 2 * time.Millisecond
+	groupMax                  = 64
 )
 
 var walTable = crc32.MakeTable(crc32.Castagnoli)
@@ -63,11 +65,11 @@ func openApp(dir string) (*app, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
-	compactBytes, compactOps, err := compactionThresholds()
+	compactBytes, compactOps, compactMinInterval, err := compactionThresholds()
 	if err != nil {
 		return nil, err
 	}
-	a := &app{s: emptyState(), file: filepath.Join(dir, "state.json"), writes: make(chan *writeJob, 512), stop: make(chan struct{}), stopped: make(chan struct{}), compactBytes: compactBytes, compactOps: compactOps, compactRequests: make(chan struct{}, 1), compactStop: make(chan struct{}), compactDone: make(chan struct{})}
+	a := &app{s: emptyState(), file: filepath.Join(dir, "state.json"), writes: make(chan *writeJob, 512), stop: make(chan struct{}), stopped: make(chan struct{}), compactBytes: compactBytes, compactOps: compactOps, compactMinInterval: compactMinInterval, compactRequests: make(chan struct{}, 1), compactStop: make(chan struct{}), compactDone: make(chan struct{})}
 	if err := a.loadSnapshot(); err != nil {
 		return nil, err
 	}
@@ -113,12 +115,12 @@ func openApp(dir string) (*app, error) {
 	return a, nil
 }
 
-func compactionThresholds() (int64, uint64, error) {
+func compactionThresholds() (int64, uint64, time.Duration, error) {
 	bytesLimit := int64(defaultSnapshotSize)
 	if value, ok := os.LookupEnv("WAL_COMPACT_BYTES"); ok {
 		parsed, err := strconv.ParseInt(value, 10, 64)
 		if err != nil || parsed < 1 {
-			return 0, 0, fmt.Errorf("invalid WAL_COMPACT_BYTES %q: must be a positive byte count", value)
+			return 0, 0, 0, fmt.Errorf("invalid WAL_COMPACT_BYTES %q: must be a positive byte count", value)
 		}
 		bytesLimit = parsed
 	}
@@ -126,11 +128,19 @@ func compactionThresholds() (int64, uint64, error) {
 	if value, ok := os.LookupEnv("WAL_COMPACT_OPS"); ok {
 		parsed, err := strconv.ParseUint(value, 10, 64)
 		if err != nil || parsed < 1 {
-			return 0, 0, fmt.Errorf("invalid WAL_COMPACT_OPS %q: must be a positive record count", value)
+			return 0, 0, 0, fmt.Errorf("invalid WAL_COMPACT_OPS %q: must be a positive record count", value)
 		}
 		opsLimit = parsed
 	}
-	return bytesLimit, opsLimit, nil
+	minInterval := defaultCompactMinInterval
+	if value, ok := os.LookupEnv("WAL_COMPACT_MIN_INTERVAL"); ok {
+		parsed, err := time.ParseDuration(value)
+		if err != nil || parsed < 0 {
+			return 0, 0, 0, fmt.Errorf("invalid WAL_COMPACT_MIN_INTERVAL %q: must be a non-negative duration", value)
+		}
+		minInterval = parsed
+	}
+	return bytesLimit, opsLimit, minInterval, nil
 }
 
 func (a *app) loadSnapshot() error {
@@ -152,14 +162,13 @@ func (a *app) loadSnapshot() error {
 	if err != nil {
 		return err
 	}
-	var probe map[string]json.RawMessage
-	if err = json.Unmarshal(b, &probe); err != nil {
+	var env snapshotEnvelope
+	if err = json.Unmarshal(b, &env); err != nil {
 		return err
 	}
-	if _, ok := probe["state"]; ok {
-		var env snapshotEnvelope
-		if err = json.Unmarshal(b, &env); err != nil || env.Format != 1 || len(env.State) == 0 {
-			return fmt.Errorf("invalid snapshot envelope: %w", err)
+	if len(env.State) > 0 {
+		if env.Format != 1 {
+			return fmt.Errorf("invalid snapshot envelope format %d", env.Format)
 		}
 		if err = json.Unmarshal(env.State, &a.s); err != nil {
 			return err
@@ -433,6 +442,7 @@ func (a *app) scheduleCompaction() {
 
 func (a *app) compactionLoop() {
 	defer close(a.compactDone)
+	var lastCompaction time.Time
 	for {
 		select {
 		case <-a.compactStop:
@@ -440,9 +450,23 @@ func (a *app) compactionLoop() {
 		case <-a.compactRequests:
 		}
 		for a.compactionNeeded() {
-			// Let already queued writes drain before taking the immutable snapshot.
-			// GET handlers share RLock, but the snapshot capture briefly excludes
-			// writers while it serializes a consistent state image.
+			if !lastCompaction.IsZero() && a.compactMinInterval > 0 {
+				wait := a.compactMinInterval - time.Since(lastCompaction)
+				if wait > 0 {
+					timer := time.NewTimer(wait)
+					select {
+					case <-a.compactStop:
+						if !timer.Stop() {
+							<-timer.C
+						}
+						return
+					case <-timer.C:
+					}
+				}
+			}
+			// Let already queued writes drain before copying the immutable snapshot.
+			// GET handlers share RLock; serialization and disk I/O occur after the
+			// consistent state copy has released it.
 			if len(a.writes) != 0 {
 				timer := time.NewTimer(25 * time.Millisecond)
 				select {
@@ -456,10 +480,12 @@ func (a *app) compactionLoop() {
 				continue
 			}
 			started := time.Now()
+			runtime.Gosched()
 			if err := a.compactSnapshotWAL(); err != nil {
 				log.Printf("background compaction deferred: %v", err)
 				break
 			}
+			lastCompaction = time.Now()
 			if os.Getenv("WRITE_TIMING") == "1" {
 				log.Printf("snapshot timing trigger=background duration=%s", time.Since(started))
 			}
@@ -474,15 +500,16 @@ func (a *app) compactionLoop() {
 func (a *app) compactSnapshotWAL() error {
 	a.mu.RLock()
 	sequence := a.seq
-	state := a.s
-	state.ExposureHistory = a.exposureHistoryRows()
-	stateBytes, err := json.Marshal(state)
-	if err != nil {
-		a.mu.RUnlock()
-		return err
-	}
+	state := cloneStoredState(a.s)
+	state.ExposureHistory = cloneExposures(a.exposureHistoryRows())
 	walOffset, err := a.wal.Seek(0, io.SeekEnd)
 	a.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	// Serialization and disk I/O happen after releasing the application lock;
+	// the deep copy above is the immutable view for this WAL position.
+	stateBytes, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
@@ -560,6 +587,145 @@ func (a *app) compactSnapshotWAL() error {
 		return dirErr
 	}
 	return closeWALErr
+}
+
+func cloneStoredState(src storedState) storedState {
+	dst := src
+	dst.Teams = cloneMap(src.Teams)
+	dst.Tokens = cloneMap(src.Tokens)
+	dst.Ever = cloneMap(src.Ever)
+	dst.Deployments = make(map[string]*deployment, len(src.Deployments))
+	for id, original := range src.Deployments {
+		copy := *original
+		copy.Windows = cloneSlice(original.Windows)
+		copy.Packages = cloneMap(original.Packages)
+		copy.LastScan = cloneIntPointer(original.LastScan)
+		dst.Deployments[id] = &copy
+	}
+	dst.InitialDeployments = make(map[string]deploymentSnapshot, len(src.InitialDeployments))
+	for id, original := range src.InitialDeployments {
+		copy := original
+		copy.Windows = cloneSlice(original.Windows)
+		dst.InitialDeployments[id] = copy
+	}
+	dst.Releases = make(map[string]map[string]int, len(src.Releases))
+	for pkg, versions := range src.Releases {
+		dst.Releases[pkg] = cloneMap(versions)
+	}
+	dst.ReleaseRecords = cloneSlice(src.ReleaseRecords)
+	for i := range dst.ReleaseRecords {
+		dst.ReleaseRecords[i].Requires = cloneSlice(src.ReleaseRecords[i].Requires)
+		for j := range dst.ReleaseRecords[i].Requires {
+			dst.ReleaseRecords[i].Requires[j].Range.Introduced = cloneStringPointer(src.ReleaseRecords[i].Requires[j].Range.Introduced)
+			dst.ReleaseRecords[i].Requires[j].Range.Fixed = cloneStringPointer(src.ReleaseRecords[i].Requires[j].Range.Fixed)
+		}
+	}
+	dst.Yanks = cloneMap(src.Yanks)
+	dst.Freezes = cloneSlice(src.Freezes)
+	dst.Advisories = make(map[string]*advisory, len(src.Advisories))
+	for id, original := range src.Advisories {
+		copy := *original
+		copy.RangeJSON = cloneRangeJSONs(original.RangeJSON)
+		copy.InitialRanges = cloneRangeJSONs(original.InitialRanges)
+		copy.Exploited = cloneIntPointer(original.Exploited)
+		copy.AmendedDay = cloneIntPointer(original.AmendedDay)
+		copy.WithdrawnDay = cloneIntPointer(original.WithdrawnDay)
+		copy.Amendments = append([]amendmentRecord(nil), original.Amendments...)
+		for i := range copy.Amendments {
+			copy.Amendments[i].Ranges = cloneRangeJSONs(original.Amendments[i].Ranges)
+			copy.Amendments[i].Severity = cloneIntPointer(original.Amendments[i].Severity)
+		}
+		dst.Advisories[id] = &copy
+	}
+	dst.Exposures = make(map[string]exposure, len(src.Exposures))
+	for key, row := range src.Exposures {
+		dst.Exposures[key] = cloneExposure(row)
+	}
+	dst.ExposureHistory = cloneExposures(src.ExposureHistory)
+	dst.Scans = cloneSlice(src.Scans)
+	for i := range dst.Scans {
+		dst.Scans[i].Packages = cloneMap(src.Scans[i].Packages)
+	}
+	dst.Changes = cloneSlice(src.Changes)
+	for i := range dst.Changes {
+		dst.Changes[i].Criticality = cloneIntPointer(src.Changes[i].Criticality)
+		if src.Changes[i].Windows != nil {
+			windows := cloneSlice(*src.Changes[i].Windows)
+			dst.Changes[i].Windows = &windows
+		}
+	}
+	dst.Plans = make(map[string]json.RawMessage, len(src.Plans))
+	for day, plan := range src.Plans {
+		dst.Plans[day] = cloneSlice(plan)
+	}
+	dst.Idempotency = make(map[string]idemRecord, len(src.Idempotency))
+	for key, original := range src.Idempotency {
+		copy := original
+		copy.Body = cloneSlice(original.Body)
+		dst.Idempotency[key] = copy
+	}
+	dst.Acceptances = cloneSlice(src.Acceptances)
+	dst.KnownEvents = cloneSlice(src.KnownEvents)
+	return dst
+}
+
+func cloneSlice[T any](src []T) []T {
+	if src == nil {
+		return nil
+	}
+	dst := make([]T, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func cloneMap[K comparable, V any](src map[K]V) map[K]V {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[K]V, len(src))
+	for key, value := range src {
+		dst[key] = value
+	}
+	return dst
+}
+
+func cloneIntPointer(value *int) *int {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
+}
+
+func cloneStringPointer(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
+}
+
+func cloneRangeJSONs(values []rangeJSON) []rangeJSON {
+	copy := cloneSlice(values)
+	for i := range copy {
+		copy[i].Introduced = cloneStringPointer(values[i].Introduced)
+		copy[i].Fixed = cloneStringPointer(values[i].Fixed)
+	}
+	return copy
+}
+
+func cloneExposure(value exposure) exposure {
+	value.ClosedDay = cloneIntPointer(value.ClosedDay)
+	value.AcceptedUntil = cloneIntPointer(value.AcceptedUntil)
+	return value
+}
+
+func cloneExposures(values []exposure) []exposure {
+	copy := cloneSlice(values)
+	for i := range copy {
+		copy[i] = cloneExposure(values[i])
+	}
+	return copy
 }
 
 func syncDirectory(path string) error {

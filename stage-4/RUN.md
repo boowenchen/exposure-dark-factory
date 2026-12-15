@@ -23,9 +23,11 @@ Runtime environment variables:
   enables request and compaction timing diagnostics; leave it unset for normal operation.
 - `REPLAY_TIMING=1` enables the WAL replay phase log independently of `WRITE_TIMING`.
 - `WAL_COMPACT_BYTES` sets the WAL size threshold for background snapshot compaction
-  (default 8,388,608 bytes / 8 MiB).
+  (default 3,145,728 bytes / 3 MiB).
 - `WAL_COMPACT_OPS` sets the number of records since the last snapshot that triggers
-  background compaction (default 16,384).
+  background compaction (default 8,192).
+- `WAL_COMPACT_MIN_INTERVAL` sets the minimum time between background compactions
+  (default `20s`; set to `0s` to disable rate limiting).
 
 WAL records are synced before a write is acknowledged. Threshold-triggered compaction
 captures a committed state, durably installs its snapshot, then atomically replaces the
