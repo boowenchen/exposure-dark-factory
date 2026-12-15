@@ -72,6 +72,38 @@ func (a *app) summaryAtDay(day int) summaryTotals {
 	return a.summaryCache[i].summaryTotals
 }
 
+func (a *app) currentSummary(day int) summaryTotals {
+	totals := summaryTotals{Open: len(a.s.Exposures)}
+	for _, e := range a.s.Exposures {
+		adv := a.s.Advisories[e.AdvisoryID]
+		dep := a.s.Deployments[e.DeploymentID]
+		if adv == nil || dep == nil {
+			continue
+		}
+		accepted := a.acceptedUntil(e.DeploymentID, e.AdvisoryID, day)
+		overdue := day > e.OpenedDay+severityDelay(adv.Severity) && accepted == nil
+		exploited := adv.Exploited != nil && *adv.Exploited <= day
+		if overdue {
+			totals.Overdue++
+		}
+		if exploited {
+			totals.Exploited++
+		}
+		weight := dep.Criticality * adv.Severity
+		if accepted != nil {
+			weight = 0
+		}
+		if exploited {
+			weight *= 10
+		}
+		if overdue {
+			weight *= 5
+		}
+		totals.Risk += weight
+	}
+	return totals
+}
+
 // buildSummaryTimeline sweeps exposure intervals and criticality changes once. It stores
 // only event-day totals, so a summary at any as_of day is a binary search over the result.
 func buildSummaryTimeline(s *storedState) []summaryPoint {

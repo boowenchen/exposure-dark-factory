@@ -50,6 +50,7 @@ func TestSummaryTimelineMatchesReferenceAcrossHistory(t *testing.T) {
 		{DeploymentID: "d1", AdvisoryID: "A1", OpenedDay: 1, FixBy: 2, ClosedDay: &closedAt},
 		{DeploymentID: "d2", AdvisoryID: "A2", OpenedDay: 2, FixBy: 9},
 	}
+	a.s.Exposures["d2/A2"] = exposure{DeploymentID: "d2", AdvisoryID: "A2", OpenedDay: 2, FixBy: 9}
 	a.s.Changes = []changeRecord{
 		{DeploymentID: "d1", Day: 3, Criticality: criticality(3)},
 		{DeploymentID: "d1", Day: 3, Criticality: criticality(4)},
@@ -415,6 +416,36 @@ func TestKnownCutoffExcludesFlagAcceptedAfterBoundary(t *testing.T) {
 	summary := requestApp(t, a, "GET", "/summary?as_of=4&known=5", ops, "")
 	if summary.Code != 200 || !strings.Contains(summary.Body.String(), `"exploited_open":0`) || !strings.Contains(summary.Body.String(), `"risk":150`) {
 		t.Fatalf("known summary = %d %s", summary.Code, summary.Body.String())
+	}
+}
+
+func TestLateCurrentScanOpensPlanExposureOnPublicationDay(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[{"team_id":"t1","token":"team"}],"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":3,"windows":[0,1,2,3,4,5,6]}],"feed_token":"feed","scanner_token":"scan","ops_token":"ops"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+	}
+	post := func(path, key, body, token string, status int) {
+		t.Helper()
+		h := http.Header{"Authorization": []string{"Bearer " + token}, "Idempotency-Key": []string{key}}
+		if got := requestApp(t, a, "POST", path, h, body); got.Code != status {
+			t.Fatalf("POST %s = %d %s; want %d", path, got.Code, got.Body.String(), status)
+		}
+	}
+	post("/releases", "r1", `{"package":"libz","version":"1.0.0","day":0}`, "feed", 201)
+	post("/releases", "r2", `{"package":"libz","version":"1.1.0","day":0}`, "feed", 201)
+	post("/advisories", "a1", `{"advisory_id":"A1","package":"libz","ranges":[{"introduced":"1.0.0","fixed":"1.1.0"}],"severity":50,"likelihood":10,"day":8}`, "feed", 201)
+	post("/deployments/d1/scans", "s1", `{"day":3,"packages":[{"package":"libz","version":"1.0.0"}]}`, "scan", 200)
+	if e, ok := a.s.Exposures["d1/A1"]; !ok || e.OpenedDay != 8 {
+		t.Fatalf("current exposure = %+v, present=%v; want opened_day 8", e, ok)
+	}
+	in, _ := a.policyInput(8, 0)
+	if len(in.Exposures) != 1 || in.Exposures[0].OpenedDay != 8 {
+		t.Fatalf("plan exposures = %+v; want exposure opened on day 8", in.Exposures)
 	}
 }
 
