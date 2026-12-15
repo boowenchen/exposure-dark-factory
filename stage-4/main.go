@@ -2844,9 +2844,9 @@ func (a *app) buildKnownWorld(cutoff uint64) *knownWorld {
 				continue
 			}
 			world.rowsByPair[pair] = rows
-			world.bytes += 96
+			world.bytes += 128
 			for _, row := range rows {
-				world.bytes += len(row.DeploymentID) + len(row.AdvisoryID) + len(row.Package) + len(row.Ecosystem) + len(row.Version) + 48
+				world.bytes += len(row.DeploymentID) + len(row.AdvisoryID) + len(row.Package) + len(row.Ecosystem) + len(row.Version) + 160
 			}
 			if world.bytes > maxKnownWorldBytes {
 				return nil
