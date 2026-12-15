@@ -1833,6 +1833,8 @@ func (a *app) reconcile(dep string, day int) {
 				delete(a.s.Exposures, k)
 			} else {
 				e.Version = d.Packages[pk]
+				e.FixBy = e.OpenedDay + severityDelay(adv.Severity)
+				e.AcceptedUntil = a.acceptedUntil(dep, e.AdvisoryID, day)
 				a.s.Exposures[k] = e
 				if i, ok := a.openExposureHistory[k]; ok && i >= 0 && i < len(a.s.ExposureHistory) {
 					a.s.ExposureHistory[i].Version = e.Version

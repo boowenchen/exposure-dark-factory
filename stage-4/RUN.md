@@ -1,9 +1,9 @@
-# Run Stage 3
+# Run Stage 4
 
-From the `stage-3/` directory, build and start the service with:
+From the `stage-4/` directory, build and start the service with:
 
 ```sh
-docker build -t exposure-stage-3 . && docker run --rm -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-stage-3
+docker build -t exposure-stage-4 . && docker run --rm -p 8080:8080 -e PORT=8080 -v exposure-data:/data exposure-stage-4
 ```
 
 The service listens on the port in `PORT`. Persistent state is stored in `DATA_DIR`, which
@@ -19,3 +19,7 @@ work bounds.
 
 To verify that the Go package builds from the files copied by the Dockerfile, run
 `./check-build-context.sh` from this directory.
+
+The service accepts stage-3 export documents through `POST /_test/import`. Stage-4
+amendments, withdrawals, scans, acceptances, and idempotency responses are included in its
+durable state and export.

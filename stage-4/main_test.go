@@ -365,6 +365,13 @@ func TestStage4AcceptancesWithdrawalAndLateExploit(t *testing.T) {
 		t.Fatalf("withdrawn exposure: %d %s", got.Code, got.Body.String())
 	}
 	post("/advisories/A1/exploited", "x2", `{"day":4}`, "feed", 409)
+	exported := requestApp(t, a, "GET", "/_test/export", nil, "")
+	if exported.Code != 200 {
+		t.Fatalf("export: %d %s", exported.Code, exported.Body.String())
+	}
+	if got := requestApp(t, a, "POST", "/_test/import", nil, exported.Body.String()); got.Code != 204 {
+		t.Fatalf("stage-4 import: %d %s", got.Code, got.Body.String())
+	}
 }
 
 func TestCanonicalJSONPreservesArrayOrderAndValues(t *testing.T) {
