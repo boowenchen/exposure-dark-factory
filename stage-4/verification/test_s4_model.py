@@ -3,6 +3,7 @@
 Each step sends a request (a mix of valid ones and single deliberate faults), compares status+code with the model,
 and every few steps compares /exposures, /summary and /deployments (now, as_of, known) with the model's replay.
 """
+import os
 import random
 
 import pytest
@@ -170,6 +171,6 @@ def run(seed, steps=70, late_share=0.25):
     return w, m
 
 
-@pytest.mark.parametrize("seed", range(1, 13))
+@pytest.mark.parametrize("seed", range(1, 13 + int(os.environ.get("EXTRA_SEEDS", "0"))))
 def test_random_history_matches_reference_model(seed):
     run(seed)
