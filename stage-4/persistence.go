@@ -352,7 +352,9 @@ func errorCapture() *capture {
 }
 
 func (a *app) snapshotAndTruncate() error {
-	state, err := json.Marshal(a.s)
+	persisted := a.s
+	persisted.ExposureHistory = a.exposureHistoryRows()
+	state, err := json.Marshal(persisted)
 	if err != nil {
 		return err
 	}

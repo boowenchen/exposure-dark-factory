@@ -164,19 +164,56 @@ type freezeRecord struct {
 	Day          int    `json:"day"`
 }
 type app struct {
-	mu                  sync.RWMutex
-	s                   storedState
-	file                string
-	wal                 *os.File
-	seq                 uint64
-	writes              chan *writeJob
-	stop                chan struct{}
-	stopped             chan struct{}
-	openExposureHistory map[string]int
-	scansByDeployment   map[string][]int
-	summaryMu           sync.Mutex
-	summaryCache        []summaryPoint
-	summaryCacheReady   bool
+	mu                    sync.RWMutex
+	s                     storedState
+	file                  string
+	wal                   *os.File
+	seq                   uint64
+	writes                chan *writeJob
+	stop                  chan struct{}
+	stopped               chan struct{}
+	exposureHistoryByPair map[exposurePairKey][]exposure
+	scansByDeployment     map[string][]int
+	scansByPackage        map[deploymentPackageKey][]int
+	deploymentsByPkg      map[string]map[string]struct{}
+	advisoriesByPkg       map[string][]string
+	summaryMu             sync.Mutex
+	summaryCache          []summaryPoint
+	summaryCacheReady     bool
+	readSnapshotMu        sync.Mutex
+	readSnapshot          *app
+	readSnapshotSeq       uint64
+	readSnapshotFull      bool
+	readSlots             chan struct{}
+	viewMu                sync.Mutex
+	viewCache             map[string]cachedView
+	viewCacheOrder        []string
+	viewCacheBytes        int
+	viewFlights           map[string]*viewFlight
+}
+
+type cachedView struct {
+	response *capture
+	bytes    int
+}
+
+type viewFlight struct {
+	done     chan struct{}
+	response *capture
+}
+
+const (
+	maxReadSnapshotBytes = 128 << 20
+	maxViewCacheBytes    = 16 << 20
+)
+
+type deploymentPackageKey struct {
+	deployment string
+	packageKey string
+}
+type exposurePairKey struct {
+	deployment string
+	advisory   string
 }
 
 func emptyState() storedState {
@@ -193,15 +230,40 @@ func (a *app) nextMoment() uint64 {
 
 // rebuildHistoryIndexes reconstructs runtime-only indexes after snapshot/import restore.
 func (a *app) rebuildHistoryIndexes() {
-	a.openExposureHistory = make(map[string]int, len(a.s.Exposures))
-	for i, e := range a.s.ExposureHistory {
-		if e.ClosedDay == nil {
-			a.openExposureHistory[exposureKey(e.DeploymentID, e.AdvisoryID)] = i
-		}
+	a.exposureHistoryByPair = make(map[exposurePairKey][]exposure)
+	for _, e := range a.s.ExposureHistory {
+		pair := exposurePairKey{deployment: e.DeploymentID, advisory: e.AdvisoryID}
+		a.exposureHistoryByPair[pair] = append(a.exposureHistoryByPair[pair], e)
 	}
 	a.scansByDeployment = make(map[string][]int, len(a.s.Deployments))
+	a.scansByPackage = make(map[deploymentPackageKey][]int)
+	a.deploymentsByPkg = make(map[string]map[string]struct{})
+	a.advisoriesByPkg = make(map[string][]string, len(a.s.Advisories))
 	for i, scan := range a.s.Scans {
 		a.scansByDeployment[scan.DeploymentID] = append(a.scansByDeployment[scan.DeploymentID], i)
+		for pkg := range scan.Packages {
+			key := deploymentPackageKey{deployment: scan.DeploymentID, packageKey: pkg}
+			a.scansByPackage[key] = append(a.scansByPackage[key], i)
+			if a.deploymentsByPkg[pkg] == nil {
+				a.deploymentsByPkg[pkg] = make(map[string]struct{})
+			}
+			a.deploymentsByPkg[pkg][scan.DeploymentID] = struct{}{}
+		}
+	}
+	for dep, d := range a.s.Deployments {
+		for pkg := range d.Packages {
+			if a.deploymentsByPkg[pkg] == nil {
+				a.deploymentsByPkg[pkg] = make(map[string]struct{})
+			}
+			a.deploymentsByPkg[pkg][dep] = struct{}{}
+		}
+	}
+	for id, adv := range a.s.Advisories {
+		pkg := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
+		a.advisoriesByPkg[pkg] = append(a.advisoriesByPkg[pkg], id)
+	}
+	for pkg := range a.advisoriesByPkg {
+		sort.Strings(a.advisoriesByPkg[pkg])
 	}
 	for _, indexes := range a.scansByDeployment {
 		sort.SliceStable(indexes, func(i, j int) bool {
@@ -326,12 +388,12 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"status": "ok"})
 		return
 	}
+	if r.Method == http.MethodGet && r.URL.Path == "/dashboard" {
+		serveDashboard(w)
+		return
+	}
 	if r.Method == http.MethodGet {
-		a.mu.RLock()
-		cw := &capture{h: make(http.Header)}
-		a.route(cw, r)
-		a.mu.RUnlock()
-		writeCapture(w, cw)
+		a.serveSnapshotGET(w, r)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
@@ -347,6 +409,276 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeCapture(w, <-job.done)
+}
+
+func (a *app) serveSnapshotGET(w http.ResponseWriter, r *http.Request) {
+	a.readSnapshotMu.Lock()
+	if a.readSlots == nil {
+		a.readSlots = make(chan struct{}, 2)
+	}
+	slots := a.readSlots
+	a.readSnapshotMu.Unlock()
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-r.Context().Done():
+		return
+	}
+
+	snapshot, generation, err := a.snapshotForRead(r.URL.Path == "/_test/export")
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, "unavailable")
+		return
+	}
+	key := a.viewKey(generation, r)
+	if cached := a.cachedView(key); cached != nil {
+		writeCapture(w, cached)
+		return
+	}
+	flight, owner := a.beginViewFlight(key)
+	if !owner {
+		select {
+		case <-flight.done:
+			if flight.response != nil {
+				writeCapture(w, flight.response)
+			} else {
+				fail(w, http.StatusServiceUnavailable, "unavailable")
+			}
+		case <-r.Context().Done():
+		}
+		return
+	}
+
+	response := &capture{h: make(http.Header)}
+	snapshot.route(response, r)
+	a.finishViewFlight(key, flight, response)
+	writeCapture(w, response)
+}
+
+// snapshotForRead makes one immutable copy per committed write sequence. GET
+// handlers then run without holding the writer's state lock.
+func (a *app) snapshotForRead(full bool) (*app, uint64, error) {
+	for {
+		a.mu.RLock()
+		generation := a.seq
+		a.mu.RUnlock()
+
+		a.readSnapshotMu.Lock()
+		a.mu.RLock()
+		if a.seq != generation {
+			a.mu.RUnlock()
+			a.readSnapshotMu.Unlock()
+			continue
+		}
+		if a.readSnapshot != nil && a.readSnapshotSeq == generation && (a.readSnapshotFull || !full) {
+			snapshot := a.readSnapshot
+			a.mu.RUnlock()
+			a.readSnapshotMu.Unlock()
+			return snapshot, generation, nil
+		}
+		var snapshot *app
+		if full {
+			stateCopy := a.s
+			stateCopy.ExposureHistory = a.exposureHistoryRows()
+			data, err := json.Marshal(stateCopy)
+			a.mu.RUnlock()
+			if err != nil {
+				a.readSnapshotMu.Unlock()
+				return nil, 0, err
+			}
+			if len(data) > maxReadSnapshotBytes {
+				a.readSnapshotMu.Unlock()
+				return nil, 0, errors.New("read snapshot exceeds memory limit")
+			}
+			var state storedState
+			if err := json.Unmarshal(data, &state); err != nil {
+				a.readSnapshotMu.Unlock()
+				return nil, 0, err
+			}
+			snapshot = &app{s: state}
+			snapshot.rebuildHistoryIndexes()
+		} else {
+			snapshot = a.compactReadSnapshot()
+			a.mu.RUnlock()
+		}
+		a.readSnapshot = snapshot
+		a.readSnapshotSeq = generation
+		a.readSnapshotFull = full
+		a.readSnapshotMu.Unlock()
+		return snapshot, generation, nil
+	}
+}
+
+func (a *app) compactReadSnapshot() *app {
+	s := emptyState()
+	s.Highest, s.AsOfFloor, s.ScanFloor = a.s.Highest, a.s.AsOfFloor, a.s.ScanFloor
+	s.MomentSequence = a.s.MomentSequence
+	s.Tokens = make(map[string]caller, len(a.s.Tokens))
+	for token, c := range a.s.Tokens {
+		s.Tokens[token] = c
+	}
+	s.Deployments = make(map[string]*deployment, len(a.s.Deployments))
+	for id, d := range a.s.Deployments {
+		copy := *d
+		copy.Windows = append([]int(nil), d.Windows...)
+		copy.Packages = clonePackages(d.Packages)
+		if d.LastScan != nil {
+			v := *d.LastScan
+			copy.LastScan = &v
+		}
+		s.Deployments[id] = &copy
+	}
+	s.InitialDeployments = make(map[string]deploymentSnapshot, len(a.s.InitialDeployments))
+	for id, d := range a.s.InitialDeployments {
+		d.Windows = append([]int(nil), d.Windows...)
+		s.InitialDeployments[id] = d
+	}
+	s.Advisories = make(map[string]*advisory, len(a.s.Advisories))
+	for id, original := range a.s.Advisories {
+		copy := *original
+		copy.RangeJSON = append([]rangeJSON(nil), original.RangeJSON...)
+		copy.InitialRanges = append([]rangeJSON(nil), original.InitialRanges...)
+		copy.Amendments = append([]amendmentRecord(nil), original.Amendments...)
+		for i := range copy.Amendments {
+			copy.Amendments[i].Ranges = append([]rangeJSON(nil), original.Amendments[i].Ranges...)
+			if original.Amendments[i].Severity != nil {
+				v := *original.Amendments[i].Severity
+				copy.Amendments[i].Severity = &v
+			}
+		}
+		if original.Exploited != nil {
+			v := *original.Exploited
+			copy.Exploited = &v
+		}
+		if original.AmendedDay != nil {
+			v := *original.AmendedDay
+			copy.AmendedDay = &v
+		}
+		if original.WithdrawnDay != nil {
+			v := *original.WithdrawnDay
+			copy.WithdrawnDay = &v
+		}
+		s.Advisories[id] = &copy
+	}
+	s.Exposures = make(map[string]exposure, len(a.s.Exposures))
+	for key, e := range a.s.Exposures {
+		s.Exposures[key] = e
+	}
+	s.Scans = append([]scanRecord(nil), a.s.Scans...)
+	s.Changes = append([]changeRecord(nil), a.s.Changes...)
+	s.ReleaseRecords = append([]releaseRecord(nil), a.s.ReleaseRecords...)
+	s.Acceptances = append([]acceptanceRecord(nil), a.s.Acceptances...)
+	s.KnownEvents = append([]knownEvent(nil), a.s.KnownEvents...)
+	snapshot := &app{s: s}
+	snapshot.scansByDeployment = cloneIndex(a.scansByDeployment)
+	snapshot.scansByPackage = cloneIndex(a.scansByPackage)
+	snapshot.advisoriesByPkg = cloneIndex(a.advisoriesByPkg)
+	snapshot.deploymentsByPkg = make(map[string]map[string]struct{}, len(a.deploymentsByPkg))
+	for pkg, deployments := range a.deploymentsByPkg {
+		copy := make(map[string]struct{}, len(deployments))
+		for id := range deployments {
+			copy[id] = struct{}{}
+		}
+		snapshot.deploymentsByPkg[pkg] = copy
+	}
+	snapshot.exposureHistoryByPair = make(map[exposurePairKey][]exposure, len(a.exposureHistoryByPair))
+	for pair, rows := range a.exposureHistoryByPair {
+		snapshot.exposureHistoryByPair[pair] = rows
+	}
+	if snapshot.scansByDeployment == nil || snapshot.scansByPackage == nil || snapshot.advisoriesByPkg == nil || snapshot.deploymentsByPkg == nil {
+		snapshot.rebuildHistoryIndexes()
+	}
+	return snapshot
+}
+
+func cloneIndex[K comparable, V any](source map[K][]V) map[K][]V {
+	if source == nil {
+		return nil
+	}
+	copy := make(map[K][]V, len(source))
+	for key, values := range source {
+		copy[key] = append([]V(nil), values...)
+	}
+	return copy
+}
+
+func (a *app) viewKey(generation uint64, r *http.Request) string {
+	auth := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+	return strconv.FormatUint(generation, 10) + "\x00" + r.URL.RequestURI() + "\x00" + hex.EncodeToString(auth[:])
+}
+
+func cloneCapture(source *capture) *capture {
+	copy := &capture{h: source.h.Clone(), status: source.status}
+	copy.body.Write(source.body.Bytes())
+	return copy
+}
+
+func (a *app) cachedView(key string) *capture {
+	a.viewMu.Lock()
+	defer a.viewMu.Unlock()
+	if entry, ok := a.viewCache[key]; ok {
+		return cloneCapture(entry.response)
+	}
+	return nil
+}
+
+func (a *app) beginViewFlight(key string) (*viewFlight, bool) {
+	a.viewMu.Lock()
+	defer a.viewMu.Unlock()
+	if a.viewCache == nil {
+		a.viewCache = make(map[string]cachedView)
+	}
+	if a.viewFlights == nil {
+		a.viewFlights = make(map[string]*viewFlight)
+	}
+	if entry, ok := a.viewCache[key]; ok {
+		return &viewFlight{done: closedSignal(), response: cloneCapture(entry.response)}, false
+	}
+	if flight := a.viewFlights[key]; flight != nil {
+		return flight, false
+	}
+	flight := &viewFlight{done: make(chan struct{})}
+	a.viewFlights[key] = flight
+	return flight, true
+}
+
+func closedSignal() chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+func (a *app) finishViewFlight(key string, flight *viewFlight, response *capture) {
+	a.viewMu.Lock()
+	flight.response = cloneCapture(response)
+	entryBytes := response.body.Len() + len(key)
+	for k, values := range response.h {
+		entryBytes += len(k)
+		for _, value := range values {
+			entryBytes += len(value)
+		}
+	}
+	if entryBytes <= maxViewCacheBytes {
+		if a.viewCache == nil {
+			a.viewCache = make(map[string]cachedView)
+		}
+		if _, exists := a.viewCache[key]; !exists {
+			for a.viewCacheBytes+entryBytes > maxViewCacheBytes && len(a.viewCacheOrder) > 0 {
+				oldest := a.viewCacheOrder[0]
+				a.viewCacheOrder = a.viewCacheOrder[1:]
+				if old, ok := a.viewCache[oldest]; ok {
+					a.viewCacheBytes -= old.bytes
+					delete(a.viewCache, oldest)
+				}
+			}
+			a.viewCache[key] = cachedView{response: cloneCapture(response), bytes: entryBytes}
+			a.viewCacheOrder = append(a.viewCacheOrder, key)
+			a.viewCacheBytes += entryBytes
+		}
+	}
+	delete(a.viewFlights, key)
+	close(flight.done)
+	a.viewMu.Unlock()
 }
 
 func writeCapture(w http.ResponseWriter, cw *capture) {
@@ -847,7 +1179,7 @@ func (a *app) testRoute(w http.ResponseWriter, r *http.Request) {
 func (a *app) exportState() storedState {
 	s := a.s
 	s.SchemaVersion = 4
-	s.ExposureHistory = append([]exposure(nil), a.s.ExposureHistory...)
+	s.ExposureHistory = a.exposureHistoryRows()
 	sort.Slice(s.ExposureHistory, func(i, j int) bool {
 		left, right := s.ExposureHistory[i], s.ExposureHistory[j]
 		if left.DeploymentID != right.DeploymentID {
@@ -880,6 +1212,21 @@ func (a *app) exportState() storedState {
 		return left.FixBy < right.FixBy
 	})
 	return s
+}
+
+func (a *app) exposureHistoryRows() []exposure {
+	if a.exposureHistoryByPair == nil {
+		return append([]exposure(nil), a.s.ExposureHistory...)
+	}
+	capacity := 0
+	for _, pairRows := range a.exposureHistoryByPair {
+		capacity += len(pairRows)
+	}
+	rows := make([]exposure, 0, capacity)
+	for _, pairRows := range a.exposureHistoryByPair {
+		rows = append(rows, pairRows...)
+	}
+	return rows
 }
 
 type resetBody struct {
@@ -1636,45 +1983,18 @@ func (a *app) createAdvisory(w http.ResponseWriter, b []byte) {
 	}
 	adv := &advisory{ID: x.ID, Ecosystem: ecosystemField(x.Ecosystem), Package: x.Package, RangeJSON: x.Ranges, InitialRanges: append([]rangeJSON(nil), x.Ranges...), Severity: x.Severity, InitialSeverity: x.Severity, Likelihood: x.Likelihood, Day: x.Day, PublishedSeq: a.nextMoment()}
 	a.s.Advisories[x.ID] = adv
-	deploymentIDs := make([]string, 0, len(a.s.Deployments))
-	for id := range a.s.Deployments {
-		deploymentIDs = append(deploymentIDs, id)
-	}
-	sort.Strings(deploymentIDs)
-	for _, id := range deploymentIDs {
-		a.reconcileAdvisory(id, adv, x.Day)
+	if a.advisoriesByPkg == nil || a.deploymentsByPkg == nil {
+		a.rebuildHistoryIndexes()
+	} else {
+		pkg := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
+		a.advisoriesByPkg[pkg] = append(a.advisoriesByPkg[pkg], adv.ID)
+		sort.Strings(a.advisoriesByPkg[pkg])
 	}
 	a.s.Highest = x.Day
+	a.rebuildAdvisoryPairs(x.ID)
 	writeJSON(w, 201, map[string]any{"advisory": a.advisoryJSON(adv)})
 }
 
-func (a *app) reconcileAdvisory(deploymentID string, adv *advisory, day int) {
-	d := a.s.Deployments[deploymentID]
-	pk := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
-	ver := d.Packages[pk]
-	if ver == "" || adv.Day > day || !containsVersion(adv, ver) {
-		return
-	}
-	key := exposureKey(deploymentID, adv.ID)
-	if _, exists := a.s.Exposures[key]; exists {
-		return
-	}
-	days := 30
-	if adv.Severity >= 90 {
-		days = 7
-	} else if adv.Severity < 40 {
-		days = 180
-	} else if adv.Severity < 70 {
-		days = 90
-	}
-	e := exposure{DeploymentID: deploymentID, AdvisoryID: adv.ID, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: ver, OpenedDay: day, FixBy: day + days}
-	a.s.Exposures[key] = e
-	if a.openExposureHistory == nil {
-		a.rebuildHistoryIndexes()
-	}
-	a.openExposureHistory[key] = len(a.s.ExposureHistory)
-	a.s.ExposureHistory = append(a.s.ExposureHistory, e)
-}
 func (a *app) advisoryJSON(v *advisory) map[string]any {
 	return map[string]any{"advisory_id": v.ID, "ecosystem": ecosystemField(v.Ecosystem), "package": v.Package, "ranges": v.RangeJSON, "severity": v.Severity, "likelihood": v.Likelihood, "published_day": v.Day, "exploited_day": v.Exploited, "amended_day": v.AmendedDay, "withdrawn_day": v.WithdrawnDay}
 }
@@ -1779,10 +2099,8 @@ func (a *app) amend(w http.ResponseWriter, b []byte, id string) {
 	}
 	v.AmendedDay = &x.Day
 	v.Amendments = append(v.Amendments, am)
-	for dep := range a.s.Deployments {
-		a.reconcile(dep, x.Day)
-	}
 	a.s.Highest = x.Day
+	a.rebuildAdvisoryPairs(id)
 	writeJSON(w, 200, map[string]any{"advisory": a.advisoryJSON(v)})
 }
 func (a *app) withdraw(w http.ResponseWriter, b []byte, id string) {
@@ -1802,17 +2120,8 @@ func (a *app) withdraw(w http.ResponseWriter, b []byte, id string) {
 	}
 	v.WithdrawnDay = &x.Day
 	v.WithdrawnSeq = a.nextMoment()
-	for k, e := range a.s.Exposures {
-		if e.AdvisoryID == id {
-			closed := x.Day
-			if i, ok := a.openExposureHistory[k]; ok {
-				a.s.ExposureHistory[i].ClosedDay = &closed
-				delete(a.openExposureHistory, k)
-			}
-			delete(a.s.Exposures, k)
-		}
-	}
 	a.s.Highest = x.Day
+	a.rebuildAdvisoryPairs(id)
 	writeJSON(w, 200, map[string]any{"advisory": a.advisoryJSON(v)})
 }
 func (a *app) accept(w http.ResponseWriter, b []byte, c caller) {
@@ -1888,128 +2197,209 @@ func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
 		}
 	}
 	d := a.s.Deployments[id]
-	late := x.Day < a.s.Highest
 	newCurrent := d.LastScan == nil || x.Day >= *d.LastScan
 	if newCurrent {
 		d.Packages = next
 		d.LastScan = &x.Day
 	}
-	if a.scansByDeployment == nil {
+	if a.scansByDeployment == nil || a.scansByPackage == nil || a.deploymentsByPkg == nil {
 		a.rebuildHistoryIndexes()
 	}
 	a.s.Scans = append(a.s.Scans, scanRecord{DeploymentID: id, Day: x.Day, Sequence: a.nextMoment(), Packages: clonePackages(next)})
-	a.scansByDeployment[id] = append(a.scansByDeployment[id], len(a.s.Scans)-1)
-	if newCurrent {
-		a.reconcile(id, x.Day)
+	inserted := len(a.s.Scans) - 1
+	a.scansByDeployment[id] = append(a.scansByDeployment[id], inserted)
+	sort.SliceStable(a.scansByDeployment[id], func(i, j int) bool {
+		left, right := a.s.Scans[a.scansByDeployment[id][i]], a.s.Scans[a.scansByDeployment[id][j]]
+		if left.Day != right.Day {
+			return left.Day < right.Day
+		}
+		return left.Sequence < right.Sequence
+	})
+	for pkg := range next {
+		key := deploymentPackageKey{deployment: id, packageKey: pkg}
+		a.scansByPackage[key] = append(a.scansByPackage[key], inserted)
+		if a.deploymentsByPkg[pkg] == nil {
+			a.deploymentsByPkg[pkg] = make(map[string]struct{})
+		}
+		a.deploymentsByPkg[pkg][id] = struct{}{}
 	}
 	if x.Day > a.s.Highest {
 		a.s.Highest = x.Day
 	}
-	if late {
-		a.rebuildCurrentExposuresForDeployment(id, a.s.Highest)
-	}
+	a.rebuildPairsForPackages(id, a.changedScanPackages(id, inserted))
 	writeJSON(w, 200, map[string]any{"deployment": a.deploymentJSON(d)})
 }
-func (a *app) reconcile(dep string, day int) {
-	if a.openExposureHistory == nil {
-		a.rebuildHistoryIndexes()
+
+type pairReplayEvent struct {
+	day     int
+	seq     uint64
+	kind    byte
+	version string
+	amend   *amendmentRecord
+}
+
+func (a *app) replayExposurePair(dep, aid string, day int, cutoff uint64) []exposure {
+	adv := a.s.Advisories[aid]
+	if adv == nil {
+		return nil
 	}
-	d := a.s.Deployments[dep]
-	effectiveDay := day
-	if a.s.Highest > effectiveDay {
-		effectiveDay = a.s.Highest
-	}
-	for k, e := range a.s.Exposures {
-		if e.DeploymentID == dep {
-			adv := a.s.Advisories[e.AdvisoryID]
-			pk := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
-			if d.Packages[pk] == "" || !containsVersion(adv, d.Packages[pk]) {
-				closed := day
-				if i, ok := a.openExposureHistory[k]; ok && i >= 0 && i < len(a.s.ExposureHistory) {
-					a.s.ExposureHistory[i].ClosedDay = &closed
-					delete(a.openExposureHistory, k)
-				}
-				delete(a.s.Exposures, k)
-			} else {
-				e.Version = d.Packages[pk]
-				e.FixBy = e.OpenedDay + severityDelay(adv.Severity)
-				e.AcceptedUntil = a.acceptedUntil(dep, e.AdvisoryID, effectiveDay)
-				a.s.Exposures[k] = e
-				if i, ok := a.openExposureHistory[k]; ok && i >= 0 && i < len(a.s.ExposureHistory) {
-					a.s.ExposureHistory[i].Version = e.Version
-				}
-			}
+	pkg := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
+	events := make([]pairReplayEvent, 0, len(a.scansByDeployment[dep])+len(adv.Amendments)+2)
+	for _, i := range a.scansByDeployment[dep] {
+		scan := &a.s.Scans[i]
+		if scan.Day <= day && scan.Sequence < cutoff {
+			events = append(events, pairReplayEvent{day: scan.Day, seq: scan.Sequence, kind: 's', version: scan.Packages[pkg]})
 		}
 	}
-	advisoryIDs := make([]string, 0, len(a.s.Advisories))
-	for aid := range a.s.Advisories {
-		advisoryIDs = append(advisoryIDs, aid)
+	if adv.Day <= day && adv.PublishedSeq < cutoff {
+		events = append(events, pairReplayEvent{day: adv.Day, seq: adv.PublishedSeq, kind: 'p'})
 	}
-	sort.Strings(advisoryIDs)
-	for _, aid := range advisoryIDs {
-		adv := a.s.Advisories[aid]
-		pk := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
-		ver := d.Packages[pk]
-		if ver != "" && adv.Day <= effectiveDay && (adv.WithdrawnDay == nil || *adv.WithdrawnDay > effectiveDay) && containsVersion(adv, ver) {
-			key := exposureKey(dep, aid)
-			if _, exists := a.s.Exposures[key]; !exists {
-				openedDay := day
-				if adv.Day > openedDay {
-					openedDay = adv.Day
-				}
-				e := exposure{DeploymentID: dep, AdvisoryID: aid, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: ver, OpenedDay: openedDay, FixBy: openedDay + severityDelay(adv.Severity)}
-				a.s.Exposures[key] = e
-				if a.openExposureHistory == nil {
-					a.rebuildHistoryIndexes()
-				}
-				a.openExposureHistory[key] = len(a.s.ExposureHistory)
-				a.s.ExposureHistory = append(a.s.ExposureHistory, e)
+	for i := range adv.Amendments {
+		am := &adv.Amendments[i]
+		if am.Ranges != nil && am.Day <= day && am.Sequence < cutoff {
+			events = append(events, pairReplayEvent{day: am.Day, seq: am.Sequence, kind: 'a', amend: am})
+		}
+	}
+	if adv.WithdrawnDay != nil && *adv.WithdrawnDay <= day && adv.WithdrawnSeq < cutoff {
+		events = append(events, pairReplayEvent{day: *adv.WithdrawnDay, seq: adv.WithdrawnSeq, kind: 'w'})
+	}
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].day != events[j].day {
+			return events[i].day < events[j].day
+		}
+		return events[i].seq < events[j].seq
+	})
+	ranges := adv.InitialRanges
+	if len(ranges) == 0 {
+		ranges = adv.RangeJSON
+	}
+	versionText := ""
+	if len(a.scansByDeployment[dep]) == 0 {
+		if deployment := a.s.Deployments[dep]; deployment != nil {
+			versionText = deployment.Packages[pkg]
+		}
+	}
+	published, withdrawn, open := false, false, false
+	openedDay, openIndex := 0, -1
+	rows := make([]exposure, 0, 2)
+	evaluate := func(moment int) {
+		vulnerable := published && !withdrawn && versionText != "" && containsVersionRanges(adv, ranges, versionText)
+		if vulnerable && !open {
+			openedDay = moment
+			rows = append(rows, exposure{DeploymentID: dep, AdvisoryID: aid, Ecosystem: ecosystemField(adv.Ecosystem), Package: adv.Package, Version: versionText, OpenedDay: openedDay, FixBy: openedDay + severityDelay(adv.Severity)})
+			openIndex = len(rows) - 1
+			open = true
+			return
+		}
+		if !vulnerable && open {
+			closed := moment
+			rows[openIndex].ClosedDay = &closed
+			open = false
+			openIndex = -1
+			return
+		}
+		if vulnerable && open && rows[openIndex].Version != versionText {
+			closed := moment
+			previous := rows[openIndex]
+			rows[openIndex].ClosedDay = &closed
+			previous.Version = versionText
+			previous.ClosedDay = nil
+			rows = append(rows, previous)
+			openIndex = len(rows) - 1
+		}
+	}
+	for _, event := range events {
+		switch event.kind {
+		case 's':
+			versionText = event.version
+		case 'p':
+			published = true
+			ranges = adv.InitialRanges
+		case 'a':
+			ranges = event.amend.Ranges
+		case 'w':
+			withdrawn = true
+		}
+		evaluate(event.day)
+	}
+	return rows
+}
+
+func (a *app) rebuildExposurePairs(pairs map[exposurePairKey]struct{}) {
+	if len(pairs) == 0 {
+		return
+	}
+	if a.exposureHistoryByPair == nil {
+		a.rebuildHistoryIndexes()
+	}
+	for pair := range pairs {
+		delete(a.s.Exposures, exposureKey(pair.deployment, pair.advisory))
+		rows := a.replayExposurePair(pair.deployment, pair.advisory, a.s.Highest, ^uint64(0))
+		a.exposureHistoryByPair[pair] = rows
+		for _, e := range rows {
+			if e.ClosedDay == nil {
+				e.AcceptedUntil = a.acceptedUntil(pair.deployment, pair.advisory, a.s.Highest)
+				a.s.Exposures[exposureKey(pair.deployment, pair.advisory)] = e
 			}
 		}
 	}
 }
 
-func (a *app) rebuildCurrentExposuresForDeployment(dep string, day int) {
-	if a.openExposureHistory == nil {
+func (a *app) rebuildAdvisoryPairs(aid string) {
+	adv := a.s.Advisories[aid]
+	if adv == nil {
+		return
+	}
+	if a.deploymentsByPkg == nil {
 		a.rebuildHistoryIndexes()
 	}
-	current := make(map[string]exposure)
-	for _, e := range a.exposuresAtBeforeDeployment(day, ^uint64(0), dep) {
-		if adv := a.advisoryAt(e.AdvisoryID, day); adv != nil {
-			e.FixBy = e.OpenedDay + severityDelay(adv.Severity)
-		}
-		e.AcceptedUntil = a.acceptedUntil(dep, e.AdvisoryID, day)
-		current[e.AdvisoryID] = e
+	pkg := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
+	pairs := make(map[exposurePairKey]struct{}, len(a.deploymentsByPkg[pkg]))
+	for dep := range a.deploymentsByPkg[pkg] {
+		pairs[exposurePairKey{deployment: dep, advisory: aid}] = struct{}{}
 	}
-	for key, old := range a.s.Exposures {
-		if old.DeploymentID == dep {
-			delete(a.s.Exposures, key)
-		}
-	}
-	for i := range a.s.ExposureHistory {
-		old := &a.s.ExposureHistory[i]
-		if old.DeploymentID != dep || old.ClosedDay != nil {
-			continue
-		}
-		key := exposureKey(dep, old.AdvisoryID)
-		if e, ok := current[old.AdvisoryID]; ok {
-			old.OpenedDay = e.OpenedDay
-			old.FixBy = e.FixBy
-			old.Version = e.Version
-			a.s.Exposures[key] = e
-			delete(current, old.AdvisoryID)
-		} else {
-			closed := day
-			old.ClosedDay = &closed
-			delete(a.openExposureHistory, key)
+	a.rebuildExposurePairs(pairs)
+}
+
+func (a *app) changedScanPackages(dep string, inserted int) map[string]struct{} {
+	indexes := a.scansByDeployment[dep]
+	position := -1
+	for i, idx := range indexes {
+		if idx == inserted {
+			position = i
+			break
 		}
 	}
-	for aid, e := range current {
-		key := exposureKey(dep, aid)
-		a.s.Exposures[key] = e
-		a.openExposureHistory[key] = len(a.s.ExposureHistory)
-		a.s.ExposureHistory = append(a.s.ExposureHistory, e)
+	previous := map[string]string{}
+	if position > 0 {
+		previous = a.s.Scans[indexes[position-1]].Packages
 	}
+	current := a.s.Scans[inserted].Packages
+	changed := make(map[string]struct{})
+	for pkg, version := range previous {
+		if current[pkg] != version {
+			changed[pkg] = struct{}{}
+		}
+	}
+	for pkg, version := range current {
+		if previous[pkg] != version {
+			changed[pkg] = struct{}{}
+		}
+	}
+	return changed
+}
+
+func (a *app) rebuildPairsForPackages(dep string, packages map[string]struct{}) {
+	if a.advisoriesByPkg == nil {
+		a.rebuildHistoryIndexes()
+	}
+	pairs := make(map[exposurePairKey]struct{})
+	for pkg := range packages {
+		for _, aid := range a.advisoriesByPkg[pkg] {
+			pairs[exposurePairKey{deployment: dep, advisory: aid}] = struct{}{}
+		}
+	}
+	a.rebuildExposurePairs(pairs)
 }
 
 type changeBody struct {
@@ -2103,15 +2493,8 @@ func (a *app) deploymentViewsAt(day int) map[string]*deployment {
 	return a.deploymentViewsAtBefore(day, ^uint64(0))
 }
 func (a *app) deploymentViewsAtBefore(day int, cutoff uint64) map[string]*deployment {
-	if day >= a.s.Highest && cutoff == ^uint64(0) {
-		views := make(map[string]*deployment, len(a.s.Deployments))
-		for id, d := range a.s.Deployments {
-			c := *d
-			c.Windows = append([]int{}, d.Windows...)
-			c.Packages = clonePackages(d.Packages)
-			views[id] = &c
-		}
-		return views
+	if a.scansByDeployment == nil {
+		a.rebuildHistoryIndexes()
 	}
 	views := make(map[string]*deployment, len(a.s.Deployments))
 	for id, d := range a.s.Deployments {
@@ -2119,34 +2502,44 @@ func (a *app) deploymentViewsAtBefore(day int, cutoff uint64) map[string]*deploy
 		if !ok {
 			base = deploymentSnapshot{Criticality: d.Criticality, Windows: d.Windows}
 		}
-		views[id] = &deployment{ID: d.ID, TeamID: d.TeamID, Criticality: base.Criticality,
-			Windows: append([]int{}, base.Windows...), Packages: map[string]string{}}
-	}
-	lastDay := make(map[string]int, len(views))
-	hasScan := make(map[string]bool, len(views))
-	for i := range a.s.Scans {
-		s := &a.s.Scans[i]
-		if s.Day <= day && s.Sequence < cutoff && (!hasScan[s.DeploymentID] || s.Day >= lastDay[s.DeploymentID] || s.Day == lastDay[s.DeploymentID]) {
-			if view := views[s.DeploymentID]; view != nil {
-				view.Packages = s.Packages
-				scanDay := s.Day
-				view.LastScan = &scanDay
-				lastDay[s.DeploymentID] = s.Day
-				hasScan[s.DeploymentID] = true
+		view := &deployment{ID: d.ID, TeamID: d.TeamID, Criticality: base.Criticality, Windows: append([]int{}, base.Windows...), Packages: map[string]string{}}
+		var latest *scanRecord
+		for _, i := range a.scansByDeployment[id] {
+			scan := &a.s.Scans[i]
+			if scan.Day <= day && scan.Sequence < cutoff && (latest == nil || scan.Day > latest.Day || scan.Day == latest.Day && scan.Sequence > latest.Sequence) {
+				latest = scan
 			}
 		}
-	}
-	for _, ch := range a.s.Changes {
-		view := views[ch.DeploymentID]
-		if view == nil || ch.Day > day || ch.Sequence >= cutoff {
-			continue
+		if latest != nil {
+			view.Packages = clonePackages(latest.Packages)
+			scanDay := latest.Day
+			view.LastScan = &scanDay
+		} else if len(a.scansByDeployment[id]) == 0 {
+			view.Packages = clonePackages(d.Packages)
+			if d.LastScan != nil {
+				scanDay := *d.LastScan
+				view.LastScan = &scanDay
+			}
 		}
-		if ch.Criticality != nil {
-			view.Criticality = *ch.Criticality
+		var latestChange *changeRecord
+		for i := range a.s.Changes {
+			ch := &a.s.Changes[i]
+			if ch.DeploymentID != id || ch.Day > day || ch.Sequence >= cutoff {
+				continue
+			}
+			if latestChange == nil || ch.Day > latestChange.Day || ch.Day == latestChange.Day && ch.Sequence >= latestChange.Sequence {
+				latestChange = ch
+			}
 		}
-		if ch.Windows != nil {
-			view.Windows = append([]int{}, (*ch.Windows)...)
+		if latestChange != nil {
+			if latestChange.Criticality != nil {
+				view.Criticality = *latestChange.Criticality
+			}
+			if latestChange.Windows != nil {
+				view.Windows = append([]int{}, (*latestChange.Windows)...)
+			}
 		}
+		views[id] = view
 	}
 	return views
 }
@@ -2155,194 +2548,83 @@ func (a *app) exposuresAt(day int) []exposure {
 	return a.exposuresAtBefore(day, ^uint64(0))
 }
 func (a *app) exposuresAtBefore(day int, cutoff uint64) []exposure {
-	if day >= a.s.Highest && cutoff == ^uint64(0) {
-		rows := make([]exposure, 0, len(a.s.Exposures))
-		for _, e := range a.s.Exposures {
-			rows = append(rows, e)
-		}
-		return rows
-	}
-	return a.exposuresAtBeforeDeployment(day, cutoff, "")
-}
-func (a *app) exposuresAtBeforeDeployment(day int, cutoff uint64, onlyDeployment string) []exposure {
-	if len(a.s.Scans) == 0 && cutoff == ^uint64(0) {
-		rows := make([]exposure, 0)
-		for _, e := range a.s.ExposureHistory {
-			if (onlyDeployment == "" || e.DeploymentID == onlyDeployment) && e.OpenedDay <= day && (e.ClosedDay == nil || day < *e.ClosedDay) {
+	if cutoff == ^uint64(0) {
+		if day >= a.s.Highest {
+			rows := make([]exposure, 0, len(a.s.Exposures))
+			for _, e := range a.s.Exposures {
 				rows = append(rows, e)
 			}
+			return rows
 		}
-		return rows
+		return a.exposureIntervalsAt(day)
 	}
-	type event struct {
-		day      int
-		seq      uint64
-		kind     byte
-		dep, adv string
-		scan     *scanRecord
-		amend    *amendmentRecord
+	return a.knownExposuresAtBefore(day, cutoff)
+}
+
+func (a *app) exposureIntervalsAt(day int) []exposure {
+	// ExposureHistory may contain several version segments for one continuous
+	// exposure. Each segment keeps the exposure's original OpenedDay, so its
+	// effective start is the previous segment's close. Select only the segment
+	// that was current at the end of the requested day.
+	rowsByPair := make(map[exposurePairKey]exposure, len(a.s.Exposures))
+	lastByPair := make(map[exposurePairKey]exposure, len(a.s.Exposures))
+	if a.exposureHistoryByPair == nil {
+		a.rebuildHistoryIndexes()
 	}
-	events := make([]event, 0, len(a.s.Scans)+len(a.s.Advisories)*2)
-	for i := range a.s.Scans {
-		s := &a.s.Scans[i]
-		if (onlyDeployment == "" || s.DeploymentID == onlyDeployment) && s.Day <= day && s.Sequence < cutoff {
-			events = append(events, event{day: s.Day, seq: s.Sequence, kind: 's', dep: s.DeploymentID, scan: s})
-		}
-	}
-	for id, v := range a.s.Advisories {
-		if v.Day <= day && v.PublishedSeq < cutoff {
-			events = append(events, event{day: v.Day, seq: v.PublishedSeq, kind: 'p', adv: id})
-		}
-		for i := range v.Amendments {
-			am := &v.Amendments[i]
-			if am.Day <= day && am.Sequence < cutoff {
-				events = append(events, event{day: am.Day, seq: am.Sequence, kind: 'a', adv: id, amend: am})
+	for key, segments := range a.exposureHistoryByPair {
+		for _, e := range segments {
+			start := e.OpenedDay
+			if prev, ok := lastByPair[key]; ok && prev.OpenedDay == e.OpenedDay && prev.ClosedDay != nil {
+				start = *prev.ClosedDay
 			}
-		}
-		if v.WithdrawnDay != nil && *v.WithdrawnDay <= day && v.WithdrawnSeq < cutoff {
-			events = append(events, event{day: *v.WithdrawnDay, seq: v.WithdrawnSeq, kind: 'w', adv: id})
-		}
-	}
-	sort.SliceStable(events, func(i, j int) bool {
-		if events[i].day != events[j].day {
-			return events[i].day < events[j].day
-		}
-		return events[i].seq < events[j].seq
-	})
-	type pairKey struct{ deployment, advisory string }
-	type pairState struct {
-		version string
-		open    bool
-		opened  int
-	}
-	type advisoryState struct {
-		published, withdrawn bool
-		generation           uint32
-		ranges               []rangeJSON
-	}
-	type rangeKey struct {
-		advisory   string
-		version    string
-		generation uint32
-	}
-	states := make(map[pairKey]*pairState)
-	replayAdvisories := make(map[string]*advisoryState)
-	containsCache := make(map[rangeKey]bool)
-	advisoriesByPackage := make(map[string][]string)
-	for id, v := range a.s.Advisories {
-		advisoriesByPackage[packageKey(ecosystemField(v.Ecosystem), v.Package)] = append(advisoriesByPackage[packageKey(ecosystemField(v.Ecosystem), v.Package)], id)
-	}
-	deploymentPackages := make(map[string]map[string]string, len(a.s.Deployments))
-	deploymentsByPackage := make(map[string]map[string]struct{})
-	get := func(dep, aid string) *pairState {
-		k := pairKey{deployment: dep, advisory: aid}
-		if states[k] == nil {
-			states[k] = &pairState{}
-		}
-		return states[k]
-	}
-	rows := make(map[pairKey]exposure)
-	evaluate := func(dep, aid string, moment int) {
-		v := a.s.Advisories[aid]
-		advState := replayAdvisories[aid]
-		if v == nil || advState == nil {
-			return
-		}
-		st := get(dep, aid)
-		key := pairKey{deployment: dep, advisory: aid}
-		vulnerable := false
-		if advState.published && !advState.withdrawn && st.version != "" {
-			rangeKey := rangeKey{advisory: aid, version: st.version, generation: advState.generation}
-			var cached bool
-			vulnerable, cached = containsCache[rangeKey]
-			if !cached {
-				vulnerable = containsVersionRanges(v, advState.ranges, st.version)
-				containsCache[rangeKey] = vulnerable
-			}
-		}
-		if vulnerable && !st.open {
-			st.open = true
-			st.opened = moment
-			rows[key] = exposure{DeploymentID: dep, AdvisoryID: aid, Ecosystem: ecosystemField(v.Ecosystem), Package: v.Package, Version: st.version, OpenedDay: moment}
-		} else if !vulnerable && st.open {
-			st.open = false
-			delete(rows, key)
-		}
-	}
-	for _, ev := range events {
-		if ev.kind == 's' {
-			old := deploymentPackages[ev.dep]
-			if old == nil {
-				old = map[string]string{}
-			}
-			changed := map[string]bool{}
-			for pkg, ver := range old {
-				if ev.scan.Packages[pkg] != ver {
-					changed[pkg] = true
+			lastByPair[key] = e
+			if start <= day {
+				if e.ClosedDay == nil || day < *e.ClosedDay {
+					rowsByPair[key] = e
+				} else {
+					delete(rowsByPair, key)
 				}
 			}
-			for pkg, ver := range ev.scan.Packages {
-				if old[pkg] != ver {
-					changed[pkg] = true
-				}
-			}
-			for pkg := range changed {
-				oldVersion, newVersion := old[pkg], ev.scan.Packages[pkg]
-				if oldVersion != "" {
-					delete(deploymentsByPackage[pkg], ev.dep)
-				}
-				if newVersion != "" {
-					if deploymentsByPackage[pkg] == nil {
-						deploymentsByPackage[pkg] = make(map[string]struct{})
-					}
-					deploymentsByPackage[pkg][ev.dep] = struct{}{}
-				}
-				for _, aid := range advisoriesByPackage[pkg] {
-					st := get(ev.dep, aid)
-					st.version = newVersion
-					evaluate(ev.dep, aid, ev.day)
-				}
-			}
-			deploymentPackages[ev.dep] = clonePackages(ev.scan.Packages)
+		}
+	}
+	rows := make([]exposure, 0, len(rowsByPair))
+	for _, e := range rowsByPair {
+		rows = append(rows, e)
+	}
+	return rows
+}
+
+func (a *app) knownExposuresAtBefore(day int, cutoff uint64) []exposure {
+	if a.scansByPackage == nil || a.advisoriesByPkg == nil || a.deploymentsByPkg == nil {
+		a.rebuildHistoryIndexes()
+	}
+	rows := make([]exposure, 0, len(a.s.Exposures))
+	for aid, adv := range a.s.Advisories {
+		if adv.Day > day || adv.PublishedSeq >= cutoff {
 			continue
 		}
-		v := a.s.Advisories[ev.adv]
-		if v == nil {
-			continue
-		}
-		advState := replayAdvisories[ev.adv]
-		if advState == nil {
-			advState = &advisoryState{}
-			replayAdvisories[ev.adv] = advState
-		}
-		switch ev.kind {
-		case 'p':
-			advState.published = true
-			advState.ranges = v.InitialRanges
-		case 'a':
-			if ev.amend.Ranges != nil {
-				advState.generation++
-				advState.ranges = ev.amend.Ranges
+		pkg := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
+		for dep := range a.deploymentsByPkg[pkg] {
+			scans := a.scansByPackage[deploymentPackageKey{deployment: dep, packageKey: pkg}]
+			touched := false
+			for _, i := range scans {
+				scan := a.s.Scans[i]
+				if scan.Day <= day && scan.Sequence < cutoff {
+					touched = true
+					break
+				}
 			}
-		case 'w':
-			advState.withdrawn = true
-		}
-		pkg := packageKey(ecosystemField(v.Ecosystem), v.Package)
-		for dep := range deploymentsByPackage[pkg] {
-			evaluate(dep, ev.adv, ev.day)
-		}
-	}
-	for k, e := range rows {
-		if st := states[k]; st != nil {
-			e.Version = st.version
-			rows[k] = e
+			if !touched {
+				continue
+			}
+			for _, interval := range a.replayExposurePair(dep, aid, day, cutoff) {
+				if interval.OpenedDay <= day && (interval.ClosedDay == nil || day < *interval.ClosedDay) {
+					rows = append(rows, interval)
+				}
+			}
 		}
 	}
-	out := make([]exposure, 0, len(rows))
-	for _, e := range rows {
-		out = append(out, e)
-	}
-	return out
+	return rows
 }
 func (a *app) acceptedUntil(deploymentID, advisoryID string, day int) *int {
 	return a.acceptedUntilBefore(deploymentID, advisoryID, day, ^uint64(0))

@@ -452,8 +452,10 @@ func TestLateCurrentScanOpensPlanExposureOnPublicationDay(t *testing.T) {
 	post("/deployments/d1/scans", "s2", `{"day":10,"packages":[{"package":"libz","version":"1.0.0"}]}`, "scan", 200)
 	post("/releases", "r4", `{"package":"pad","version":"1.1.0","day":12}`, "feed", 201)
 	post("/deployments/d1/scans", "s3", `{"day":6,"packages":[{"package":"libz","version":"1.0.0"}]}`, "scan", 200)
-	if got := a.s.Exposures["d1/A1"]; got.OpenedDay != 8 || !validState(&a.s) {
-		t.Fatalf("late scan current state = %+v; stateValid=%v; want opened_day 8 and valid state", got, validState(&a.s))
+	state := a.s
+	state.ExposureHistory = a.exposureHistoryRows()
+	if got := a.s.Exposures["d1/A1"]; got.OpenedDay != 8 || !validState(&state) {
+		t.Fatalf("late scan current state = %+v; stateValid=%v; want opened_day 8 and valid state", got, validState(&state))
 	}
 	if err := a.close(); err != nil {
 		t.Fatal(err)
