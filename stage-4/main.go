@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -191,6 +192,7 @@ type app struct {
 	knownWorldMu          sync.Mutex
 	knownWorldStore       *knownWorldStore
 	knownEpoch            uint64
+	knownWorldBuilds      atomic.Uint64
 	viewMu                sync.Mutex
 	viewCache             map[string]cachedView
 	viewCacheOrder        []string
@@ -2851,6 +2853,7 @@ func (a *app) knownWorldCached(day int, cutoff uint64) bool {
 }
 
 func (a *app) buildKnownWorld(day int, cutoff uint64) *knownWorld {
+	a.knownWorldBuilds.Add(1)
 	if a.exposureHistoryByPair == nil || a.scansByDeployment == nil || a.advisoriesByPkg == nil || a.deploymentsByPkg == nil {
 		a.rebuildHistoryIndexes()
 	}
@@ -3020,6 +3023,15 @@ func (a *app) knownCutoff(r *http.Request) uint64 {
 	for _, ev := range a.s.KnownEvents {
 		if ev.Day > n && ev.Sequence < cutoff {
 			cutoff = ev.Sequence
+		}
+	}
+	if cutoff == ^uint64(0) {
+		// No accepted request is later than this known day yet. Use the exclusive
+		// end of the current event prefix as its cache key. If a later-day event
+		// arrives, its sequence equals this value and therefore fixes the same
+		// prefix; a same-day event advances the key and correctly rebuilds it.
+		if a.s.MomentSequence < ^uint64(0) {
+			return a.s.MomentSequence + 1
 		}
 	}
 	return cutoff

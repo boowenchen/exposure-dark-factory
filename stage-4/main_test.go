@@ -473,6 +473,66 @@ func TestKnownWorldReplaysOnlyPairsTouchedByLateScans(t *testing.T) {
 	}
 }
 
+func TestKnownWorldCacheSurvivesLaterWritesAndRefreshesLiveHighestDay(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[{"team_id":"t1","token":"team"}],"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":3,"windows":[0,1,2,3,4,5,6]}],"feed_token":"feed","scanner_token":"scan","ops_token":"ops"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+	}
+	post := func(path, key, body, token string, status int) {
+		t.Helper()
+		h := http.Header{"Authorization": []string{"Bearer " + token}, "Idempotency-Key": []string{key}}
+		if got := requestApp(t, a, "POST", path, h, body); got.Code != status {
+			t.Fatalf("POST %s = %d %s; want %d", path, got.Code, got.Body.String(), status)
+		}
+	}
+	post("/releases", "r1", `{"package":"libz","version":"1.0.0","day":0}`, "feed", 201)
+	post("/releases", "r2", `{"package":"libz","version":"1.1.0","day":0}`, "feed", 201)
+	post("/advisories", "a1", `{"advisory_id":"A1","package":"libz","ranges":[{"introduced":"1.0.0","fixed":"1.1.0"}],"severity":50,"likelihood":10,"day":0}`, "feed", 201)
+	post("/deployments/d1/scans", "s1", `{"day":1,"packages":[{"package":"libz","version":"1.0.0"}]}`, "scan", 200)
+	post("/releases", "r3", `{"package":"pad","version":"1.0.0","day":5}`, "feed", 201)
+	ops := http.Header{"Authorization": []string{"Bearer ops"}}
+	get := func(path string) {
+		t.Helper()
+		if got := requestApp(t, a, "GET", path, ops, ""); got.Code != 200 {
+			t.Fatalf("GET %s = %d %s", path, got.Code, got.Body.String())
+		}
+	}
+	get("/exposures?as_of=1&known=1")
+	if got := a.knownWorldBuilds.Load(); got != 1 {
+		t.Fatalf("known world builds after warm = %d, want 1", got)
+	}
+	// Day 5 fixed the known=1 cutoff. A still later write cannot change it.
+	post("/releases", "r4", `{"package":"pad","version":"1.1.0","day":6}`, "feed", 201)
+	get("/exposures?as_of=1&known=1")
+	if got := a.knownWorldBuilds.Load(); got != 1 {
+		t.Fatalf("fixed known cutoff rebuilt after later write: builds=%d", got)
+	}
+
+	// At the current highest day there is no later-day event yet. Its prefix is
+	// cached under the exclusive end sequence and must change after a same-day write.
+	get("/exposures?as_of=6&known=6")
+	if got := a.knownWorldBuilds.Load(); got != 2 {
+		t.Fatalf("highest-day known world builds = %d, want 2", got)
+	}
+	post("/releases", "r5", `{"package":"pad","version":"1.2.0","day":6}`, "feed", 201)
+	get("/exposures?as_of=6&known=6")
+	if got := a.knownWorldBuilds.Load(); got != 3 {
+		t.Fatalf("highest-day known world did not rebuild after same-day write: builds=%d", got)
+	}
+	// A day-7 write now fixes known=6 at exactly the old exclusive boundary,
+	// so that unchanged prefix can be reused without another replay.
+	post("/releases", "r6", `{"package":"pad","version":"1.3.0","day":7}`, "feed", 201)
+	get("/exposures?as_of=6&known=6")
+	if got := a.knownWorldBuilds.Load(); got != 3 {
+		t.Fatalf("fixed highest-day prefix replayed after later-day write: builds=%d", got)
+	}
+}
+
 func TestPartialDeploymentChangesCarryForwardFieldsAcrossViewsAndPlans(t *testing.T) {
 	a, err := openApp(t.TempDir())
 	if err != nil {
