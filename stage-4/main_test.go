@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestViaRootlessCycleSerializesEmptyArrays(t *testing.T) {
@@ -417,6 +418,128 @@ func TestKnownCutoffExcludesFlagAcceptedAfterBoundary(t *testing.T) {
 	if summary.Code != 200 || !strings.Contains(summary.Body.String(), `"exploited_open":0`) || !strings.Contains(summary.Body.String(), `"risk":150`) {
 		t.Fatalf("known summary = %d %s", summary.Code, summary.Body.String())
 	}
+}
+
+func TestPartialDeploymentChangesCarryForwardFieldsAcrossViewsAndPlans(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	baseWindows := []int{0, 3}
+	changedWindows := []int{0, 5}
+	criticality1, criticality4 := 1, 4
+	a.s.Highest = 6
+	a.s.Tokens["ops"] = caller{Role: "ops"}
+	a.s.Deployments["d1"] = &deployment{ID: "d1", TeamID: "t1", Criticality: 4, Windows: changedWindows, Packages: map[string]string{}}
+	a.s.InitialDeployments["d1"] = deploymentSnapshot{Criticality: 3, Windows: baseWindows}
+	a.s.Deployments["d2"] = &deployment{ID: "d2", TeamID: "t1", Criticality: 2, Windows: []int{1, 2}, Packages: map[string]string{}}
+	a.s.InitialDeployments["d2"] = deploymentSnapshot{Criticality: 2, Windows: []int{1, 2}}
+	a.s.Deployments["d3"] = &deployment{ID: "d3", TeamID: "t1", Criticality: 4, Windows: []int{2, 6}, Packages: map[string]string{}}
+	a.s.InitialDeployments["d3"] = deploymentSnapshot{Criticality: 3, Windows: []int{0, 3}}
+	a.s.Changes = []changeRecord{
+		{DeploymentID: "d1", Day: 1, Sequence: 1, Windows: &changedWindows},
+		{DeploymentID: "d1", Day: 2, Sequence: 2, Criticality: &criticality1},
+		{DeploymentID: "d1", Day: 3, Sequence: 3, Criticality: &criticality4},
+		{DeploymentID: "d3", Day: 1, Sequence: 1, Criticality: &criticality1},
+		{DeploymentID: "d3", Day: 2, Sequence: 2, Windows: &changedWindows},
+	}
+
+	want := []struct {
+		day         int
+		cutoff      uint64
+		criticality int
+		windows     []int
+	}{
+		{day: 0, cutoff: ^uint64(0), criticality: 3, windows: baseWindows},
+		{day: 1, cutoff: ^uint64(0), criticality: 3, windows: changedWindows},
+		{day: 2, cutoff: ^uint64(0), criticality: 1, windows: changedWindows},
+		// The known cutoff between the two changes includes windows only.
+		{day: 2, cutoff: 2, criticality: 3, windows: changedWindows},
+		{day: 4, cutoff: ^uint64(0), criticality: 4, windows: changedWindows},
+	}
+	for _, tc := range want {
+		got := a.deploymentViewsAtBefore(tc.day, tc.cutoff)["d1"]
+		if got.Criticality != tc.criticality || !equalInts(got.Windows, tc.windows) {
+			t.Errorf("deployment view day=%d cutoff=%d = criticality %d windows %v, want %d %v", tc.day, tc.cutoff, got.Criticality, got.Windows, tc.criticality, tc.windows)
+		}
+		other := a.deploymentViewsAtBefore(tc.day, tc.cutoff)["d2"]
+		if other.Criticality != 2 || !equalInts(other.Windows, []int{1, 2}) {
+			t.Errorf("unmodified deployment changed: %+v", other)
+		}
+	}
+	for day, expected := range map[int]struct {
+		criticality int
+		windows     []int
+	}{
+		0: {criticality: 3, windows: []int{0, 3}},
+		1: {criticality: 1, windows: []int{0, 3}},
+		2: {criticality: 1, windows: changedWindows},
+	} {
+		got := a.deploymentViewsAt(day)["d3"]
+		if got.Criticality != expected.criticality || !equalInts(got.Windows, expected.windows) {
+			t.Errorf("reverse-order deployment view day=%d = criticality %d windows %v, want %d %v", day, got.Criticality, got.Windows, expected.criticality, expected.windows)
+		}
+	}
+
+	for day, windows := range map[int][]int{0: baseWindows, 1: changedWindows, 2: changedWindows, 6: changedWindows} {
+		got := requestApp(t, a, "GET", fmt.Sprintf("/deployments/d1?as_of=%d", day), http.Header{"Authorization": []string{"Bearer ops"}}, "")
+		if got.Code != 200 || !strings.Contains(got.Body.String(), fmt.Sprintf(`"windows":%s`, mustJSON(t, windows))) {
+			t.Errorf("deployment as_of=%d: %d %s; want windows %v", day, got.Code, got.Body.String(), windows)
+		}
+	}
+	plan, _ := a.policyInput(6, 0)
+	if got := plan.Deployments["d1"].Windows; !got[0] || !got[5] || got[3] {
+		t.Fatalf("plan windows after partial changes = %v; want [0,5]", got)
+	}
+}
+
+func TestCurrentSummaryDoesNotWaitForHistoricalReplaySlots(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[],"deployments":[],"feed_token":"feed","scanner_token":"scan","ops_token":"ops"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+	}
+	a.readSlots = make(chan struct{}, 2)
+	a.readSlots <- struct{}{}
+	a.readSlots <- struct{}{}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- requestApp(t, a, "GET", "/summary", http.Header{"Authorization": []string{"Bearer ops"}}, "")
+	}()
+	select {
+	case got := <-done:
+		if got.Code != 200 {
+			t.Fatalf("summary: %d %s", got.Code, got.Body.String())
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("current summary waited on historical replay semaphore")
+	}
+}
+
+func equalInts(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func mustJSON(t *testing.T, value any) string {
+	t.Helper()
+	b, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func TestLateCurrentScanOpensPlanExposureOnPublicationDay(t *testing.T) {

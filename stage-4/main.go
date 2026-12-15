@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -185,11 +187,42 @@ type app struct {
 	readSnapshotSeq       uint64
 	readSnapshotFull      bool
 	readSlots             chan struct{}
+	knownWorldMu          sync.Mutex
+	knownWorldStore       *knownWorldStore
+	knownEpoch            uint64
 	viewMu                sync.Mutex
 	viewCache             map[string]cachedView
 	viewCacheOrder        []string
 	viewCacheBytes        int
 	viewFlights           map[string]*viewFlight
+}
+
+type knownWorld struct {
+	rowsByPair map[exposurePairKey][]exposure
+	bytes      int
+}
+
+type knownWorldEntry struct {
+	key   knownWorldKey
+	world *knownWorld
+}
+
+type knownWorldKey struct {
+	epoch  uint64
+	cutoff uint64
+}
+
+type knownWorldFlight struct {
+	done  chan struct{}
+	world *knownWorld
+}
+
+type knownWorldStore struct {
+	mu      sync.Mutex
+	entries map[knownWorldKey]*list.Element
+	order   *list.List
+	flights map[knownWorldKey]*knownWorldFlight
+	bytes   int
 }
 
 type cachedView struct {
@@ -205,6 +238,7 @@ type viewFlight struct {
 const (
 	maxReadSnapshotBytes = 128 << 20
 	maxViewCacheBytes    = 16 << 20
+	maxKnownWorldBytes   = 256 << 20
 )
 
 type deploymentPackageKey struct {
@@ -412,19 +446,6 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) serveSnapshotGET(w http.ResponseWriter, r *http.Request) {
-	a.readSnapshotMu.Lock()
-	if a.readSlots == nil {
-		a.readSlots = make(chan struct{}, 2)
-	}
-	slots := a.readSlots
-	a.readSnapshotMu.Unlock()
-	select {
-	case slots <- struct{}{}:
-		defer func() { <-slots }()
-	case <-r.Context().Done():
-		return
-	}
-
 	snapshot, generation, err := a.snapshotForRead(r.URL.Path == "/_test/export")
 	if err != nil {
 		fail(w, http.StatusServiceUnavailable, "unavailable")
@@ -449,6 +470,43 @@ func (a *app) serveSnapshotGET(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Current-view reads and cache hits must not queue behind historical replay.
+	// Only the owner of a cold as_of/known view consumes a replay slot; identical
+	// requests coalesce above and wait without occupying another slot.
+	query := r.URL.Query()
+	needsReplay := (r.URL.Path == "/summary" || r.URL.Path == "/exposures") && (query.Has("as_of") || query.Has("known"))
+	if needsReplay && query.Has("known") {
+		values := query["known"]
+		if len(values) == 1 && regexp.MustCompile(`^[0-9]+$`).MatchString(values[0]) {
+			cutoff := snapshot.knownCutoff(r)
+			if cutoff != ^uint64(0) && snapshot.knownWorldCached(cutoff) {
+				needsReplay = false
+			}
+		}
+	}
+	if needsReplay {
+		a.readSnapshotMu.Lock()
+		if a.readSlots == nil {
+			limit := runtime.GOMAXPROCS(0)
+			if limit < 1 {
+				limit = 1
+			}
+			if limit > 8 {
+				limit = 8
+			}
+			a.readSlots = make(chan struct{}, limit)
+		}
+		slots := a.readSlots
+		a.readSnapshotMu.Unlock()
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		case <-r.Context().Done():
+			a.finishViewFlight(key, flight, nil)
+			return
+		}
+	}
+
 	response := &capture{h: make(http.Header)}
 	snapshot.route(response, r)
 	a.finishViewFlight(key, flight, response)
@@ -470,6 +528,7 @@ func (a *app) snapshotForRead(full bool) (*app, uint64, error) {
 			a.readSnapshotMu.Unlock()
 			continue
 		}
+		epoch := a.knownEpoch
 		if a.readSnapshot != nil && a.readSnapshotSeq == generation && (a.readSnapshotFull || !full) {
 			snapshot := a.readSnapshot
 			a.mu.RUnlock()
@@ -506,12 +565,27 @@ func (a *app) snapshotForRead(full bool) (*app, uint64, error) {
 				return nil, 0, err
 			}
 		}
+		snapshot.knownEpoch = epoch
+		snapshot.knownWorldStore = a.sharedKnownWorldStore()
 		a.readSnapshot = snapshot
 		a.readSnapshotSeq = generation
 		a.readSnapshotFull = full
 		a.readSnapshotMu.Unlock()
 		return snapshot, generation, nil
 	}
+}
+
+func (a *app) sharedKnownWorldStore() *knownWorldStore {
+	a.knownWorldMu.Lock()
+	defer a.knownWorldMu.Unlock()
+	if a.knownWorldStore == nil {
+		a.knownWorldStore = &knownWorldStore{
+			entries: make(map[knownWorldKey]*list.Element),
+			order:   list.New(),
+			flights: make(map[knownWorldKey]*knownWorldFlight),
+		}
+	}
+	return a.knownWorldStore
 }
 
 func (a *app) compactReadSnapshot() (*app, error) {
@@ -685,30 +759,33 @@ func closedSignal() chan struct{} {
 
 func (a *app) finishViewFlight(key string, flight *viewFlight, response *capture) {
 	a.viewMu.Lock()
-	flight.response = cloneCapture(response)
-	entryBytes := response.body.Len() + len(key)
-	for k, values := range response.h {
-		entryBytes += len(k)
-		for _, value := range values {
-			entryBytes += len(value)
-		}
-	}
-	if entryBytes <= maxViewCacheBytes {
-		if a.viewCache == nil {
-			a.viewCache = make(map[string]cachedView)
-		}
-		if _, exists := a.viewCache[key]; !exists {
-			for a.viewCacheBytes+entryBytes > maxViewCacheBytes && len(a.viewCacheOrder) > 0 {
-				oldest := a.viewCacheOrder[0]
-				a.viewCacheOrder = a.viewCacheOrder[1:]
-				if old, ok := a.viewCache[oldest]; ok {
-					a.viewCacheBytes -= old.bytes
-					delete(a.viewCache, oldest)
-				}
+	flight.response = nil
+	if response != nil {
+		flight.response = cloneCapture(response)
+		entryBytes := response.body.Len() + len(key)
+		for k, values := range response.h {
+			entryBytes += len(k)
+			for _, value := range values {
+				entryBytes += len(value)
 			}
-			a.viewCache[key] = cachedView{response: cloneCapture(response), bytes: entryBytes}
-			a.viewCacheOrder = append(a.viewCacheOrder, key)
-			a.viewCacheBytes += entryBytes
+		}
+		if entryBytes <= maxViewCacheBytes {
+			if a.viewCache == nil {
+				a.viewCache = make(map[string]cachedView)
+			}
+			if _, exists := a.viewCache[key]; !exists {
+				for a.viewCacheBytes+entryBytes > maxViewCacheBytes && len(a.viewCacheOrder) > 0 {
+					oldest := a.viewCacheOrder[0]
+					a.viewCacheOrder = a.viewCacheOrder[1:]
+					if old, ok := a.viewCache[oldest]; ok {
+						a.viewCacheBytes -= old.bytes
+						delete(a.viewCache, oldest)
+					}
+				}
+				a.viewCache[key] = cachedView{response: cloneCapture(response), bytes: entryBytes}
+				a.viewCacheOrder = append(a.viewCacheOrder, key)
+				a.viewCacheBytes += entryBytes
+			}
 		}
 	}
 	delete(a.viewFlights, key)
@@ -1324,6 +1401,7 @@ func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 		n.Deployments[d.ID] = &deployment{ID: d.ID, TeamID: d.TeamID, Criticality: d.Criticality, Windows: append([]int{}, d.Windows...), Packages: map[string]string{}}
 		n.InitialDeployments[d.ID] = deploymentSnapshot{Criticality: d.Criticality, Windows: append([]int{}, d.Windows...)}
 	}
+	a.knownEpoch++
 	a.s = n
 	a.rebuildHistoryIndexes()
 	a.invalidateSummaryCache()
@@ -1362,6 +1440,7 @@ func (a *app) importState(w http.ResponseWriter, r *http.Request) {
 	if next.SchemaVersion == 3 {
 		next.SchemaVersion = 4
 	}
+	a.knownEpoch++
 	a.s = next
 	a.rebuildHistoryIndexes()
 	a.invalidateSummaryCache()
@@ -2556,23 +2635,29 @@ func (a *app) deploymentViewsAtBefore(day int, cutoff uint64) map[string]*deploy
 				view.LastScan = &scanDay
 			}
 		}
-		var latestChange *changeRecord
+		var criticalityChange, windowsChange *changeRecord
 		for i := range a.s.Changes {
 			ch := &a.s.Changes[i]
 			if ch.DeploymentID != id || ch.Day > day || ch.Sequence >= cutoff {
 				continue
 			}
-			if latestChange == nil || ch.Day > latestChange.Day || ch.Day == latestChange.Day && ch.Sequence >= latestChange.Sequence {
-				latestChange = ch
+			newerThan := func(previous *changeRecord) bool {
+				// Sequence is zero on legacy/imported records. Preserve their
+				// serialized slice order when both day and sequence tie.
+				return previous == nil || ch.Day > previous.Day || ch.Day == previous.Day && ch.Sequence >= previous.Sequence
+			}
+			if ch.Criticality != nil && newerThan(criticalityChange) {
+				criticalityChange = ch
+			}
+			if ch.Windows != nil && newerThan(windowsChange) {
+				windowsChange = ch
 			}
 		}
-		if latestChange != nil {
-			if latestChange.Criticality != nil {
-				view.Criticality = *latestChange.Criticality
-			}
-			if latestChange.Windows != nil {
-				view.Windows = append([]int{}, (*latestChange.Windows)...)
-			}
+		if criticalityChange != nil {
+			view.Criticality = *criticalityChange.Criticality
+		}
+		if windowsChange != nil {
+			view.Windows = append([]int{}, (*windowsChange.Windows)...)
 		}
 		views[id] = view
 	}
@@ -2633,6 +2718,11 @@ func (a *app) knownExposuresAtBefore(day int, cutoff uint64) []exposure {
 	if a.scansByPackage == nil || a.advisoriesByPkg == nil || a.deploymentsByPkg == nil {
 		a.rebuildHistoryIndexes()
 	}
+	if cutoff != ^uint64(0) {
+		if world := a.knownWorldForCutoff(cutoff); world != nil {
+			return world.at(day)
+		}
+	}
 	rows := make([]exposure, 0, len(a.s.Exposures))
 	for aid, adv := range a.s.Advisories {
 		if adv.Day > day || adv.PublishedSeq >= cutoff {
@@ -2656,6 +2746,126 @@ func (a *app) knownExposuresAtBefore(day int, cutoff uint64) []exposure {
 				if interval.OpenedDay <= day && (interval.ClosedDay == nil || day < *interval.ClosedDay) {
 					rows = append(rows, interval)
 				}
+			}
+		}
+	}
+	return rows
+}
+
+func (a *app) knownWorldForCutoff(cutoff uint64) *knownWorld {
+	store := a.knownWorldStore
+	if store == nil {
+		return a.buildKnownWorld(cutoff)
+	}
+	key := knownWorldKey{epoch: a.knownEpoch, cutoff: cutoff}
+	store.mu.Lock()
+	if element := store.entries[key]; element != nil {
+		store.order.MoveToFront(element)
+		world := element.Value.(knownWorldEntry).world
+		store.mu.Unlock()
+		return world
+	}
+	if flight := store.flights[key]; flight != nil {
+		store.mu.Unlock()
+		<-flight.done
+		return flight.world
+	}
+	flight := &knownWorldFlight{done: make(chan struct{})}
+	store.flights[key] = flight
+	store.mu.Unlock()
+
+	world := a.buildKnownWorld(cutoff)
+	store.mu.Lock()
+	flight.world = world
+	if world != nil && world.bytes <= maxKnownWorldBytes {
+		for store.bytes+world.bytes > maxKnownWorldBytes && store.order.Len() > 0 {
+			oldest := store.order.Back()
+			entry := oldest.Value.(knownWorldEntry)
+			store.bytes -= entry.world.bytes
+			delete(store.entries, entry.key)
+			store.order.Remove(oldest)
+		}
+		entry := store.order.PushFront(knownWorldEntry{key: key, world: world})
+		store.entries[key] = entry
+		store.bytes += world.bytes
+	}
+	delete(store.flights, key)
+	close(flight.done)
+	store.mu.Unlock()
+	return world
+}
+
+func (a *app) knownWorldCached(cutoff uint64) bool {
+	store := a.knownWorldStore
+	if store == nil {
+		return false
+	}
+	key := knownWorldKey{epoch: a.knownEpoch, cutoff: cutoff}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if element := store.entries[key]; element != nil {
+		store.order.MoveToFront(element)
+		return true
+	}
+	return false
+}
+
+func (a *app) buildKnownWorld(cutoff uint64) *knownWorld {
+	maxDay := -1
+	for _, event := range a.s.KnownEvents {
+		if event.Sequence < cutoff && event.Day > maxDay {
+			maxDay = event.Day
+		}
+	}
+	if maxDay < 0 {
+		return &knownWorld{rowsByPair: map[exposurePairKey][]exposure{}}
+	}
+	world := &knownWorld{rowsByPair: make(map[exposurePairKey][]exposure)}
+	for aid, adv := range a.s.Advisories {
+		if adv.PublishedSeq >= cutoff || adv.Day > maxDay {
+			continue
+		}
+		pkg := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
+		for dep := range a.deploymentsByPkg[pkg] {
+			touched := false
+			for _, index := range a.scansByPackage[deploymentPackageKey{deployment: dep, packageKey: pkg}] {
+				scan := a.s.Scans[index]
+				if scan.Day <= maxDay && scan.Sequence < cutoff {
+					touched = true
+					break
+				}
+			}
+			if !touched {
+				continue
+			}
+			pair := exposurePairKey{deployment: dep, advisory: aid}
+			rows := a.replayExposurePair(dep, aid, maxDay, cutoff)
+			if len(rows) == 0 {
+				continue
+			}
+			world.rowsByPair[pair] = rows
+			world.bytes += 96
+			for _, row := range rows {
+				world.bytes += len(row.DeploymentID) + len(row.AdvisoryID) + len(row.Package) + len(row.Ecosystem) + len(row.Version) + 48
+			}
+			if world.bytes > maxKnownWorldBytes {
+				return nil
+			}
+		}
+	}
+	return world
+}
+
+func (w *knownWorld) at(day int) []exposure {
+	rows := make([]exposure, 0)
+	for _, segments := range w.rowsByPair {
+		for i, e := range segments {
+			start := e.OpenedDay
+			if i > 0 && segments[i-1].OpenedDay == e.OpenedDay && segments[i-1].ClosedDay != nil {
+				start = *segments[i-1].ClosedDay
+			}
+			if start <= day && (e.ClosedDay == nil || day < *e.ClosedDay) {
+				rows = append(rows, e)
 			}
 		}
 	}
