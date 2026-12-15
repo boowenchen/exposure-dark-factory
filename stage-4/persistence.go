@@ -499,13 +499,18 @@ func (a *app) compactionLoop() {
 // safely skips through the snapshot sequence.
 func (a *app) compactSnapshotWAL() error {
 	a.mu.RLock()
+	copyStarted := time.Now()
 	sequence := a.seq
 	state := cloneStoredState(a.s)
 	state.ExposureHistory = cloneExposures(a.exposureHistoryRows())
 	walOffset, err := a.wal.Seek(0, io.SeekEnd)
+	copyLockTime := time.Since(copyStarted)
 	a.mu.RUnlock()
 	if err != nil {
 		return err
+	}
+	if os.Getenv("WRITE_TIMING") == "1" {
+		log.Printf("snapshot timing phase=immutable_copy lock_hold=%s", copyLockTime)
 	}
 	// Serialization and disk I/O happen after releasing the application lock;
 	// the deep copy above is the immutable view for this WAL position.
