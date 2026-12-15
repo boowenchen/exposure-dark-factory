@@ -104,7 +104,7 @@ def play_days(rec, m, rng, d0, d1, slots=4, model_ok=True):
 
 def strip_eco(x):
     if isinstance(x, dict):
-        return {k: strip_eco(v) for k, v in x.items() if not (k == "ecosystem" and v == "plain") and k not in ("via", "requires")}
+        return {k: strip_eco(v) for k, v in x.items() if not (k == "ecosystem" and v == "plain") and k not in ("via", "requires", "accepted_until", "amended_day", "withdrawn_day")}
     if isinstance(x, list):
         return [strip_eco(v) for v in x]
     return x

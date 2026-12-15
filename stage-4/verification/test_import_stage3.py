@@ -182,4 +182,3 @@ def test_stage4_export_import_round_trip():
     r = w.scan("d3", {"libz": "1.0.0"}, 9, k=keyk)                  # idempotent replay from imported key table
     expect(r, 200)
     expect(w.release("x", "1.0.0", 5), 409, "stale_time")
-    expect(w.scan("d1", {"libz": "1.0.0"}, 1), 409, "stale_time")

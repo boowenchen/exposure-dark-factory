@@ -81,7 +81,7 @@ def snap(base, tokens):
 
 def strip_eco2(x):
     if isinstance(x, dict):
-        return {k: strip_eco2(v) for k, v in x.items() if k not in ("via", "requires")}
+        return {k: strip_eco2(v) for k, v in x.items() if k not in ("via", "requires", "accepted_until", "amended_day", "withdrawn_day")}
     if isinstance(x, list):
         return [strip_eco2(v) for v in x]
     return x
