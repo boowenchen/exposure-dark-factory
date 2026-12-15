@@ -596,7 +596,7 @@ func validPayload(typ string, b []byte) bool {
 		return true
 	case "exploit":
 		var x exploitBody
-		return required("day") && decode(b, &x) == nil && x.Day >= 0 && (x.Since == nil || *x.Since >= 0 && *x.Since <= x.Day)
+		return required("day") && !fieldNull(fields, "since") && decode(b, &x) == nil && x.Day >= 0 && (x.Since == nil || *x.Since >= 0 && *x.Since <= x.Day)
 	case "amendment":
 		var x amendmentBody
 		if !required("day") || fieldNull(fields, "ranges") || fieldNull(fields, "severity") || decode(b, &x) != nil || x.Day < 0 || x.Ranges == nil && x.Severity == nil || x.Severity != nil && (*x.Severity < 0 || *x.Severity > 100) {
@@ -1652,12 +1652,12 @@ func (a *app) amend(w http.ResponseWriter, b []byte, id string) {
 		return
 	}
 	v := a.s.Advisories[id]
-	if v.WithdrawnDay != nil {
-		fail(w, 409, "withdrawn")
-		return
-	}
 	if x.Day < a.s.Highest {
 		fail(w, 409, "stale_time")
+		return
+	}
+	if v.WithdrawnDay != nil {
+		fail(w, 409, "withdrawn")
 		return
 	}
 	if x.Ranges != nil {
@@ -1705,12 +1705,12 @@ func (a *app) withdraw(w http.ResponseWriter, b []byte, id string) {
 		return
 	}
 	v := a.s.Advisories[id]
-	if v.WithdrawnDay != nil {
-		fail(w, 409, "withdrawn")
-		return
-	}
 	if x.Day < a.s.Highest {
 		fail(w, 409, "stale_time")
+		return
+	}
+	if v.WithdrawnDay != nil {
+		fail(w, 409, "withdrawn")
 		return
 	}
 	v.WithdrawnDay = &x.Day
@@ -2059,6 +2059,11 @@ func (a *app) exposuresAtBefore(day int, cutoff uint64) []exposure {
 		ranges                     []rangeJSON
 	}
 	states := make(map[string]*pairState)
+	advisoriesByPackage := make(map[string][]string)
+	for id, v := range a.s.Advisories {
+		advisoriesByPackage[packageKey(ecosystemField(v.Ecosystem), v.Package)] = append(advisoriesByPackage[packageKey(ecosystemField(v.Ecosystem), v.Package)], id)
+	}
+	deploymentPackages := make(map[string]map[string]string, len(a.s.Deployments))
 	get := func(dep, aid string) *pairState {
 		k := exposureKey(dep, aid)
 		if states[k] == nil {
@@ -2094,13 +2099,29 @@ func (a *app) exposuresAtBefore(day int, cutoff uint64) []exposure {
 	}
 	for _, ev := range events {
 		if ev.kind == 's' {
-			for aid, v := range a.s.Advisories {
-				if ev.day >= v.Day {
+			old := deploymentPackages[ev.dep]
+			if old == nil {
+				old = map[string]string{}
+			}
+			changed := map[string]bool{}
+			for pkg, ver := range old {
+				if ev.scan.Packages[pkg] != ver {
+					changed[pkg] = true
+				}
+			}
+			for pkg, ver := range ev.scan.Packages {
+				if old[pkg] != ver {
+					changed[pkg] = true
+				}
+			}
+			for pkg := range changed {
+				for _, aid := range advisoriesByPackage[pkg] {
 					st := get(ev.dep, aid)
-					st.version = ev.scan.Packages[packageKey(ecosystemField(v.Ecosystem), v.Package)]
+					st.version = ev.scan.Packages[pkg]
 					evaluate(ev.dep, aid, ev.day)
 				}
 			}
+			deploymentPackages[ev.dep] = clonePackages(ev.scan.Packages)
 			continue
 		}
 		v := a.s.Advisories[ev.adv]
@@ -2109,6 +2130,9 @@ func (a *app) exposuresAtBefore(day int, cutoff uint64) []exposure {
 		}
 		for dep := range a.s.Deployments {
 			st := get(dep, ev.adv)
+			if ev.kind == 'p' && st.version == "" {
+				st.version = deploymentPackages[dep][packageKey(ecosystemField(v.Ecosystem), v.Package)]
+			}
 			switch ev.kind {
 			case 'p':
 				st.published = true
