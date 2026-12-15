@@ -13,20 +13,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	walMaxRecord = 64 << 20
-	// Keep compaction off the request path throughout the required 180-day
-	// volume profile. WAL records remain synced per accepted batch; these higher
-	// thresholds bound recovery work without serializing a full history during
-	// the measured workload.
-	snapshotOps  = 16_384
-	snapshotSize = 128 << 20
-	groupDelay   = 2 * time.Millisecond
-	groupMax     = 64
+	walMaxRecord        = 64 << 20
+	defaultSnapshotOps  = 16_384
+	defaultSnapshotSize = 8 << 20
+	groupDelay          = 2 * time.Millisecond
+	groupMax            = 64
 )
 
 var walTable = crc32.MakeTable(crc32.Castagnoli)
@@ -65,7 +62,11 @@ func openApp(dir string) (*app, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
-	a := &app{s: emptyState(), file: filepath.Join(dir, "state.json"), writes: make(chan *writeJob, 512), stop: make(chan struct{}), stopped: make(chan struct{})}
+	compactBytes, compactOps, err := compactionThresholds()
+	if err != nil {
+		return nil, err
+	}
+	a := &app{s: emptyState(), file: filepath.Join(dir, "state.json"), writes: make(chan *writeJob, 512), stop: make(chan struct{}), stopped: make(chan struct{}), compactBytes: compactBytes, compactOps: compactOps, compactRequests: make(chan struct{}, 1), compactStop: make(chan struct{}), compactDone: make(chan struct{})}
 	if err := a.loadSnapshot(); err != nil {
 		return nil, err
 	}
@@ -97,7 +98,31 @@ func openApp(dir string) (*app, error) {
 		return nil, err
 	}
 	go a.writeLoop()
+	go a.compactionLoop()
+	if a.compactionNeeded() {
+		a.scheduleCompaction()
+	}
 	return a, nil
+}
+
+func compactionThresholds() (int64, uint64, error) {
+	bytesLimit := int64(defaultSnapshotSize)
+	if value, ok := os.LookupEnv("WAL_COMPACT_BYTES"); ok {
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || parsed < 1 {
+			return 0, 0, fmt.Errorf("invalid WAL_COMPACT_BYTES %q: must be a positive byte count", value)
+		}
+		bytesLimit = parsed
+	}
+	opsLimit := uint64(defaultSnapshotOps)
+	if value, ok := os.LookupEnv("WAL_COMPACT_OPS"); ok {
+		parsed, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || parsed < 1 {
+			return 0, 0, fmt.Errorf("invalid WAL_COMPACT_OPS %q: must be a positive record count", value)
+		}
+		opsLimit = parsed
+	}
+	return bytesLimit, opsLimit, nil
 }
 
 func (a *app) loadSnapshot() error {
@@ -121,6 +146,7 @@ func (a *app) loadSnapshot() error {
 			return err
 		}
 		a.seq = env.Sequence
+		a.snapshotSeq = env.Sequence
 	} else if err = json.Unmarshal(b, &a.s); err != nil { // legacy direct state snapshot
 		return err
 	}
@@ -132,10 +158,17 @@ func (a *app) loadSnapshot() error {
 }
 
 func (a *app) replayWAL() error {
+	wasRecovering := a.recoveringWAL
+	a.recoveringWAL = true
+	defer func() { a.recoveringWAL = wasRecovering }()
 	if _, err := a.wal.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	var offset int64
+	profile := os.Getenv("REPLAY_TIMING") == "1"
+	started := time.Now()
+	var records uint64
+	var decodeTime, executeTime time.Duration
 	header := make([]byte, 8)
 	for {
 		frameStart := offset
@@ -144,7 +177,10 @@ func (a *app) replayWAL() error {
 			break
 		}
 		if err == io.ErrUnexpectedEOF || err == io.EOF && n > 0 {
-			return a.truncateTail(frameStart)
+			if err = a.truncateTail(frameStart); err != nil {
+				return err
+			}
+			break
 		}
 		if err != nil {
 			return err
@@ -156,7 +192,10 @@ func (a *app) replayWAL() error {
 		}
 		payload := make([]byte, size)
 		if _, err = io.ReadFull(a.wal, payload); err == io.ErrUnexpectedEOF || err == io.EOF {
-			return a.truncateTail(frameStart)
+			if err = a.truncateTail(frameStart); err != nil {
+				return err
+			}
+			break
 		} else if err != nil {
 			return err
 		}
@@ -164,9 +203,11 @@ func (a *app) replayWAL() error {
 			return fmt.Errorf("WAL checksum mismatch at %d", frameStart)
 		}
 		var rec walRecord
+		decodeStarted := time.Now()
 		if err = json.Unmarshal(payload, &rec); err != nil {
 			return fmt.Errorf("invalid WAL record at %d: %w", frameStart, err)
 		}
+		decodeTime += time.Since(decodeStarted)
 		offset = frameStart + int64(8+size)
 		if rec.Sequence <= a.seq {
 			continue
@@ -174,7 +215,10 @@ func (a *app) replayWAL() error {
 		if rec.Sequence != a.seq+1 {
 			return fmt.Errorf("WAL sequence gap: got %d after %d", rec.Sequence, a.seq)
 		}
+		executeStarted := time.Now()
 		got, err := a.execute(rec.Request)
+		executeTime += time.Since(executeStarted)
+		records++
 		if err != nil {
 			return err
 		}
@@ -185,6 +229,17 @@ func (a *app) replayWAL() error {
 	}
 	if _, err := a.wal.Seek(0, io.SeekEnd); err != nil {
 		return err
+	}
+	if !wasRecovering {
+		// Route handlers keep the mutable application state and exposure history
+		// exact, but defer request-only indexes and memo maintenance while replaying.
+		// Rebuild the day bitmap once after the complete log has been applied.
+		a.rebuildExposurePairDayIndex()
+		a.clearAsOfMemo()
+		a.invalidateSummaryCache()
+	}
+	if profile {
+		log.Printf("replay timing records=%d decode=%s route=%s total=%s wal_bytes=%d", records, decodeTime, executeTime, time.Since(started), offset)
 	}
 	return nil
 }
@@ -324,24 +379,181 @@ func (a *app) processBatch(batch []*writeJob) {
 	}
 	a.seq = startSeq + uint64(len(batch))
 	a.invalidateSummaryCache()
-	if a.seq%snapshotOps < uint64(len(batch)) { // threshold crossed; snapshot in this critical section
-		snapshotStarted := time.Now()
-		if e := a.snapshotAndTruncate(); e != nil {
-			log.Printf("snapshot deferred: %v", e)
-		} else if os.Getenv("WRITE_TIMING") == "1" {
-			log.Printf("snapshot timing trigger=operations duration=%s", time.Since(snapshotStarted))
-		}
-	} else if st, e := a.wal.Stat(); e == nil && st.Size() >= snapshotSize {
-		snapshotStarted := time.Now()
-		if e = a.snapshotAndTruncate(); e != nil {
-			log.Printf("snapshot deferred: %v", e)
-		} else if os.Getenv("WRITE_TIMING") == "1" {
-			log.Printf("snapshot timing trigger=size duration=%s", time.Since(snapshotStarted))
-		}
+	if a.compactionNeededLocked() {
+		a.scheduleCompaction()
 	}
 	for i, j := range batch {
 		j.done <- responses[i]
 	}
+}
+
+func (a *app) compactionNeededLocked() bool {
+	if a.compactOps > 0 && a.seq >= a.snapshotSeq && a.seq-a.snapshotSeq >= a.compactOps {
+		return true
+	}
+	if a.compactBytes > 0 {
+		if st, err := a.wal.Stat(); err == nil && st.Size() >= a.compactBytes {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) compactionNeeded() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.compactionNeededLocked()
+}
+
+func (a *app) scheduleCompaction() {
+	select {
+	case a.compactRequests <- struct{}{}:
+	default:
+	}
+}
+
+func (a *app) compactionLoop() {
+	defer close(a.compactDone)
+	for {
+		select {
+		case <-a.compactStop:
+			return
+		case <-a.compactRequests:
+		}
+		for a.compactionNeeded() {
+			// Let already queued writes drain before taking the immutable snapshot.
+			// GET handlers share RLock, but the snapshot capture briefly excludes
+			// writers while it serializes a consistent state image.
+			if len(a.writes) != 0 {
+				timer := time.NewTimer(25 * time.Millisecond)
+				select {
+				case <-a.compactStop:
+					if !timer.Stop() {
+						<-timer.C
+					}
+					return
+				case <-timer.C:
+				}
+				continue
+			}
+			started := time.Now()
+			if err := a.compactSnapshotWAL(); err != nil {
+				log.Printf("background compaction deferred: %v", err)
+				break
+			}
+			if os.Getenv("WRITE_TIMING") == "1" {
+				log.Printf("snapshot timing trigger=background duration=%s", time.Since(started))
+			}
+		}
+	}
+}
+
+// compactSnapshotWAL writes a durable snapshot of one committed sequence while
+// requests continue. It then atomically replaces the WAL with the suffix after
+// that sequence; a crash before replacement leaves the old log, which replay
+// safely skips through the snapshot sequence.
+func (a *app) compactSnapshotWAL() error {
+	a.mu.RLock()
+	sequence := a.seq
+	state := a.s
+	state.ExposureHistory = a.exposureHistoryRows()
+	stateBytes, err := json.Marshal(state)
+	if err != nil {
+		a.mu.RUnlock()
+		return err
+	}
+	walOffset, err := a.wal.Seek(0, io.SeekEnd)
+	a.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(snapshotEnvelope{Format: 1, Sequence: sequence, State: stateBytes})
+	if err != nil {
+		return err
+	}
+	tmpSnapshot := a.file + ".tmp"
+	f, err := os.OpenFile(tmpSnapshot, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(tmpSnapshot)
+		return err
+	}
+	if err = os.Rename(tmpSnapshot, a.file); err != nil {
+		return err
+	}
+	if err = syncDirectory(filepath.Dir(a.file)); err != nil {
+		return err
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	walPath := a.file + ".wal"
+	tail := make([]byte, 0)
+	if walOffset > 0 {
+		tail = make([]byte, 0)
+		reader := io.NewSectionReader(a.wal, walOffset, int64(^uint64(0)>>1))
+		tail, err = io.ReadAll(reader)
+		if err != nil {
+			return err
+		}
+	}
+	tmpWAL := walPath + ".compact.tmp"
+	newFile, err := os.OpenFile(tmpWAL, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	if len(tail) > 0 {
+		if _, err = newFile.Write(tail); err == nil {
+			err = newFile.Sync()
+		}
+	} else {
+		err = newFile.Sync()
+	}
+	if err != nil {
+		_ = newFile.Close()
+		_ = os.Remove(tmpWAL)
+		return err
+	}
+	if _, err = newFile.Seek(0, io.SeekEnd); err != nil {
+		_ = newFile.Close()
+		_ = os.Remove(tmpWAL)
+		return err
+	}
+	if err = os.Rename(tmpWAL, walPath); err != nil {
+		_ = newFile.Close()
+		return err
+	}
+	old := a.wal
+	a.wal = newFile
+	a.snapshotSeq = sequence
+	dirErr := syncDirectory(filepath.Dir(walPath))
+	closeWALErr := old.Close()
+	if dirErr != nil {
+		return dirErr
+	}
+	return closeWALErr
+}
+
+func syncDirectory(path string) error {
+	d, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	closeErr := d.Close()
+	if err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 func (a *app) restoreAfterFailedAppend(offset int64, sequence uint64) error {
@@ -425,10 +637,17 @@ func (a *app) snapshotAndTruncate() error {
 		return err
 	}
 	_, err = a.wal.Seek(0, io.SeekEnd)
+	if err == nil {
+		a.snapshotSeq = a.seq
+	}
 	return err
 }
 
 func (a *app) close() error {
+	if a.compactStop != nil {
+		close(a.compactStop)
+		<-a.compactDone
+	}
 	close(a.stop)
 	<-a.stopped
 	return a.wal.Close()

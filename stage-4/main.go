@@ -177,6 +177,12 @@ type app struct {
 	file                   string
 	wal                    *os.File
 	seq                    uint64
+	snapshotSeq            uint64
+	compactBytes           int64
+	compactOps             uint64
+	compactRequests        chan struct{}
+	compactStop            chan struct{}
+	compactDone            chan struct{}
 	writes                 chan *writeJob
 	stop                   chan struct{}
 	stopped                chan struct{}
@@ -190,6 +196,8 @@ type app struct {
 	deploymentsByPkg       map[string]map[string]struct{}
 	advisoriesByPkg        map[string][]string
 	acceptancesByPair      map[exposurePairKey][]acceptanceRecord
+	scanPackagesByDeploy   map[string]map[string]struct{}
+	recoveringWAL          bool
 	summaryMu              sync.Mutex
 	summaryCache           []summaryPoint
 	summaryCacheReady      bool
@@ -328,6 +336,7 @@ func (a *app) rebuildHistoryIndexes() {
 	a.rebuildExposurePairDayIndex()
 	a.scansByDeployment = make(map[string][]int, len(a.s.Deployments))
 	a.scansByPackage = make(map[deploymentPackageKey][]int)
+	a.scanPackagesByDeploy = make(map[string]map[string]struct{}, len(a.s.Deployments))
 	a.deploymentsByPkg = make(map[string]map[string]struct{})
 	a.advisoriesByPkg = make(map[string][]string, len(a.s.Advisories))
 	a.acceptancesByPair = make(map[exposurePairKey][]acceptanceRecord, len(a.s.Acceptances))
@@ -338,6 +347,10 @@ func (a *app) rebuildHistoryIndexes() {
 	for i, scan := range a.s.Scans {
 		a.scansByDeployment[scan.DeploymentID] = append(a.scansByDeployment[scan.DeploymentID], i)
 		for pkg := range scan.Packages {
+			if a.scanPackagesByDeploy[scan.DeploymentID] == nil {
+				a.scanPackagesByDeploy[scan.DeploymentID] = make(map[string]struct{})
+			}
+			a.scanPackagesByDeploy[scan.DeploymentID][pkg] = struct{}{}
 			if a.deploymentsByPkg[pkg] == nil {
 				a.deploymentsByPkg[pkg] = make(map[string]struct{})
 			}
@@ -461,7 +474,9 @@ func (a *app) exposurePairID(pair exposurePairKey) uint32 {
 	id := uint32(len(a.exposurePairsByID))
 	a.exposurePairIDs[pair] = id
 	a.exposurePairsByID = append(a.exposurePairsByID, pair)
-	a.ensureExposurePairDay(a.s.Highest)
+	if !a.recoveringWAL {
+		a.ensureExposurePairDay(a.s.Highest)
+	}
 	return id
 }
 
@@ -1498,11 +1513,15 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "not_found")
 	}
 	if r.Method == http.MethodPost {
-		a.extendExposurePairDayIndex()
-		if response, ok := w.(*capture); ok && response.status >= 200 && response.status < 300 {
-			if day, changesExposureView := minAsOfDayForWrite(typ, body); changesExposureView {
-				a.invalidateAsOfMemoFrom(day)
-				a.scheduleAsOfPrewarm()
+		if !a.recoveringWAL {
+			a.extendExposurePairDayIndex()
+		}
+		if !a.recoveringWAL {
+			if response, ok := w.(*capture); ok && response.status >= 200 && response.status < 300 {
+				if day, changesExposureView := minAsOfDayForWrite(typ, body); changesExposureView {
+					a.invalidateAsOfMemoFrom(day)
+					a.scheduleAsOfPrewarm()
+				}
 			}
 		}
 	}
@@ -2866,39 +2885,33 @@ func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
 		d.Packages = next
 		d.LastScan = &x.Day
 	}
-	if a.scansByDeployment == nil || a.scansByPackage == nil || a.deploymentsByPkg == nil {
+	if a.scansByDeployment == nil || a.scansByPackage == nil || a.deploymentsByPkg == nil || a.scanPackagesByDeploy == nil {
 		a.rebuildHistoryIndexes()
 	}
-	a.s.Scans = append(a.s.Scans, scanRecord{DeploymentID: id, Day: x.Day, Sequence: a.nextMoment(), Packages: clonePackages(next)})
+	scan := scanRecord{DeploymentID: id, Day: x.Day, Sequence: a.nextMoment(), Packages: clonePackages(next)}
+	a.s.Scans = append(a.s.Scans, scan)
 	inserted := len(a.s.Scans) - 1
-	a.scansByDeployment[id] = append(a.scansByDeployment[id], inserted)
-	sort.SliceStable(a.scansByDeployment[id], func(i, j int) bool {
-		left, right := a.s.Scans[a.scansByDeployment[id][i]], a.s.Scans[a.scansByDeployment[id][j]]
-		if left.Day != right.Day {
-			return left.Day < right.Day
-		}
-		return left.Sequence < right.Sequence
+	indexes := a.scansByDeployment[id]
+	position := sort.Search(len(indexes), func(i int) bool {
+		prior := a.s.Scans[indexes[i]]
+		return prior.Day > scan.Day || prior.Day == scan.Day && prior.Sequence > scan.Sequence
 	})
+	indexes = append(indexes, 0)
+	copy(indexes[position+1:], indexes[position:])
+	indexes[position] = inserted
+	a.scansByDeployment[id] = indexes
 	changedPackages := a.changedScanPackages(id, inserted)
-	for pkg := range changedPackages {
+	for pkg := range next {
 		if a.deploymentsByPkg[pkg] == nil {
 			a.deploymentsByPkg[pkg] = make(map[string]struct{})
 		}
 		a.deploymentsByPkg[pkg][id] = struct{}{}
-	}
-	// A late insertion can change whether its immediate successor is a package
-	// transition. Re-index this deployment's short scan timeline so pair replay
-	// sees exactly the same state changes as a full replay.
-	packages := make(map[string]struct{})
-	for _, index := range a.scansByDeployment[id] {
-		for pkg := range a.s.Scans[index].Packages {
-			packages[pkg] = struct{}{}
+		if a.scanPackagesByDeploy[id] == nil {
+			a.scanPackagesByDeploy[id] = make(map[string]struct{})
 		}
+		a.scanPackagesByDeploy[id][pkg] = struct{}{}
 	}
-	for pkg := range packages {
-		delete(a.scansByPackage, deploymentPackageKey{deployment: id, packageKey: pkg})
-	}
-	a.indexScansForPackages(id, a.scansByDeployment[id])
+	a.insertScanPackageIndexes(id, position, inserted, next)
 	indexedAt := time.Now()
 	if x.Day > a.s.Highest {
 		a.s.Highest = x.Day
@@ -3033,11 +3046,15 @@ func (a *app) rebuildExposurePairs(pairs map[exposurePairKey]struct{}) {
 	for pair := range pairs {
 		id := a.exposurePairID(pair)
 		oldRows := a.exposureHistoryByPair[pair]
-		a.setExposurePairTimeline(id, oldRows, false)
+		if !a.recoveringWAL {
+			a.setExposurePairTimeline(id, oldRows, false)
+		}
 		delete(a.s.Exposures, exposureKey(pair.deployment, pair.advisory))
 		rows := a.replayExposurePair(pair.deployment, pair.advisory, a.s.Highest, ^uint64(0))
 		a.exposureHistoryByPair[pair] = rows
-		a.setExposurePairTimeline(id, rows, true)
+		if !a.recoveringWAL {
+			a.setExposurePairTimeline(id, rows, true)
+		}
 		for _, e := range rows {
 			if e.ClosedDay == nil {
 				e.AcceptedUntil = a.acceptedUntil(pair.deployment, pair.advisory, a.s.Highest)
@@ -3065,12 +3082,13 @@ func (a *app) rebuildAdvisoryPairs(aid string) {
 
 func (a *app) changedScanPackages(dep string, inserted int) map[string]struct{} {
 	indexes := a.scansByDeployment[dep]
-	position := -1
-	for i, idx := range indexes {
-		if idx == inserted {
-			position = i
-			break
-		}
+	scan := a.s.Scans[inserted]
+	position := sort.Search(len(indexes), func(i int) bool {
+		candidate := a.s.Scans[indexes[i]]
+		return candidate.Day > scan.Day || candidate.Day == scan.Day && candidate.Sequence >= scan.Sequence
+	})
+	if position >= len(indexes) || indexes[position] != inserted {
+		return map[string]struct{}{}
 	}
 	previous := map[string]string{}
 	if position > 0 {
@@ -3105,6 +3123,46 @@ func (a *app) changedScanPackages(dep string, inserted int) map[string]struct{} 
 		}
 	}
 	return changed
+}
+
+// insertScanPackageIndexes inserts only the new scan into each package's
+// cutoff-safe suffix index. Rebuilding the full deployment index on every scan
+// made WAL recovery quadratic in the number of historical scans.
+func (a *app) insertScanPackageIndexes(dep string, position, inserted int, current map[string]string) {
+	indexes := a.scansByDeployment[dep]
+	for pkg := range a.scanPackagesByDeploy[dep] {
+		key := deploymentPackageKey{deployment: dep, packageKey: pkg}
+		list := a.scansByPackage[key]
+		firstPos := len(indexes)
+		if len(list) > 0 {
+			first := a.s.Scans[list[0]]
+			firstPos = sort.Search(len(indexes), func(i int) bool {
+				candidate := a.s.Scans[indexes[i]]
+				return candidate.Day > first.Day || candidate.Day == first.Day && candidate.Sequence >= first.Sequence
+			})
+		}
+		_, present := current[pkg]
+		if present && firstPos > position {
+			// A late scan can establish this package before scans that were
+			// already accepted. Those successors become part of the package's
+			// cutoff-safe suffix even though they were absent when first indexed.
+			a.scansByPackage[key] = append([]int(nil), indexes[position:]...)
+			continue
+		}
+		include := firstPos <= position
+		if !include {
+			continue
+		}
+		at := sort.Search(len(list), func(i int) bool {
+			candidate := a.s.Scans[list[i]]
+			insertedScan := a.s.Scans[inserted]
+			return candidate.Day > insertedScan.Day || candidate.Day == insertedScan.Day && candidate.Sequence >= insertedScan.Sequence
+		})
+		list = append(list, 0)
+		copy(list[at+1:], list[at:])
+		list[at] = inserted
+		a.scansByPackage[key] = list
+	}
 }
 
 func (a *app) rebuildPairsForPackages(dep string, packages map[string]struct{}) {

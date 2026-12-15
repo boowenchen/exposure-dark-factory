@@ -18,6 +18,17 @@ Runtime environment variables:
 - `DATA_DIR` selects the durable state directory (default `/data`).
 - `PLAN_TIMING=1` enables per-request plan input, policy `Plan`, `Check`, and `Baseline`
   timing logs for profiling. Leave it unset for normal operation.
+- `REPLAY_TIMING=1` logs aggregate WAL record decode and request replay time during startup.
+- `WAL_COMPACT_BYTES` sets the WAL size threshold for background snapshot compaction
+  (default 8,388,608 bytes / 8 MiB).
+- `WAL_COMPACT_OPS` sets the number of records since the last snapshot that triggers
+  background compaction (default 16,384).
+
+WAL records are synced before a write is acknowledged. Threshold-triggered compaction
+captures a committed state, durably installs its snapshot, then atomically replaces the
+WAL with any records accepted after that snapshot. The compaction work runs outside the
+write request path. The two threshold variables can be lowered in tests to exercise the
+snapshot and WAL replacement path; invalid or non-positive values prevent startup.
 
 The process also applies an internal 1.5 GiB Go memory limit and a 50% GC target; these
 are not environment-configurable. `POLICY_VOLUME` and `POLICY_VOLUME_DAYS` are opt-in

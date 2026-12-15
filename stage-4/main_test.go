@@ -332,6 +332,82 @@ func TestWALSnapshotCompactsAndReplaysFollowingRecords(t *testing.T) {
 	}
 }
 
+func TestBackgroundWALCompactionKeepsSnapshotAndSuffixRecoverable(t *testing.T) {
+	t.Setenv("WAL_COMPACT_BYTES", "1")
+	t.Setenv("WAL_COMPACT_OPS", "100000")
+	dir := t.TempDir()
+	a, err := openApp(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reset := `{"teams":[],"deployments":[],"feed_token":"feed","scanner_token":"scan","ops_token":"ops"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != http.StatusNoContent {
+		t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		a.mu.RLock()
+		compacted := a.snapshotSeq >= 1
+		a.mu.RUnlock()
+		if compacted {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	a.mu.RLock()
+	compacted := a.snapshotSeq >= 1
+	a.mu.RUnlock()
+	if !compacted {
+		t.Fatal("background compactor did not install a snapshot")
+	}
+	header := http.Header{"Authorization": []string{"Bearer feed"}, "Idempotency-Key": []string{"suffix"}}
+	if got := requestApp(t, a, "POST", "/releases", header, `{"package":"libz","version":"1.0.0","day":0}`); got.Code != http.StatusCreated {
+		t.Fatalf("release after compaction: %d %s", got.Code, got.Body.String())
+	}
+	if err = a.close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := openApp(dir)
+	if err != nil {
+		t.Fatalf("restart after background compaction: %v", err)
+	}
+	t.Cleanup(func() { _ = b.close() })
+	if _, ok := b.s.Releases[packageKey("plain", "libz")]["1.0.0"]; !ok {
+		t.Fatal("WAL suffix accepted after snapshot was not replayed")
+	}
+	if _, ok := b.s.Idempotency["role:feed\x00suffix"]; !ok {
+		t.Fatal("WAL suffix idempotency record was not replayed")
+	}
+}
+
+func TestLateFirstPackageScanIndexesAcceptedSuccessors(t *testing.T) {
+	a := &app{s: emptyState()}
+	lastScan := 24
+	a.s.Highest = 24
+	a.s.MomentSequence = 3
+	a.s.Deployments["d"] = &deployment{ID: "d", TeamID: "team", Criticality: 1, Windows: []int{0}, Packages: map[string]string{}, LastScan: &lastScan}
+	a.s.Releases[packageKey("plain", "libz")] = map[string]int{"1.0.0": 0}
+	for i, day := range []int{17, 18, 24} {
+		a.s.Scans = append(a.s.Scans, scanRecord{DeploymentID: "d", Day: day, Sequence: uint64(i + 1), Packages: map[string]string{}})
+	}
+	a.rebuildHistoryIndexes()
+	w := httptest.NewRecorder()
+	a.scan(w, []byte(`{"day":16,"packages":[{"ecosystem":"plain","package":"libz","version":"1.0.0"}]}`), "d")
+	if w.Code != http.StatusOK {
+		t.Fatalf("late scan: %d %s", w.Code, w.Body.String())
+	}
+	indexes := a.scansByPackage[deploymentPackageKey{deployment: "d", packageKey: packageKey("plain", "libz")}]
+	if len(indexes) != 4 {
+		t.Fatalf("package index has %d scans, want newly earlier scan plus all 3 accepted successors", len(indexes))
+	}
+	want := []int{16, 17, 18, 24}
+	for i, index := range indexes {
+		if day := a.s.Scans[index].Day; day != want[i] {
+			t.Fatalf("package index day[%d]=%d, want %d", i, day, want[i])
+		}
+	}
+}
+
 func requestApp(t *testing.T, a *app, method, path string, header http.Header, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(method, path, bytes.NewBufferString(body))
