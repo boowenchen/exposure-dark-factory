@@ -129,7 +129,31 @@ the bench model's `plan` loss exactly.
 These are single-client results. The Verifier's burst of 50 (DEFECT 7 tails) is still open on
 this hash.
 
-## End to end against the product 05d3672 (final candidate)
+## End to end against the product 10f3464 (final hash)
+
+10f3464 adds background WAL compaction and a shorter recovery tail on top of 05d3672. The
+recovery change touched the scan index, so this rerun checks that plan input is unchanged.
+The setup is the same as the 05d3672 run below: an unmodified binary
+(`-mod=readonly`, CGO off), the service on CPUs 0-1 and the client on CPUs 2-3, a fresh
+`DATA_DIR` per quarter, through heavy, with `PLAN_TIMING=1`. Requests were sequential.
+
+| Seed | Profile | Product loss | Sim plan loss | Sim baseline loss | Ratio | Audit | Slowest request | Calls | Wall time |
+|---|---|---|---|---|---|---|---|---|---|
+| 101 | standard | 107,084,988 | 107,084,988 | 220,210,916 | 0.486 | pass | 0.088 s (GET deployment, `as_of`) | 11,317 | 72 s |
+| 102 | interrupted | 176,746,848 | 176,746,848 | 511,163,313 | 0.346 | pass | 0.097 s (GET exposures, `as_of` + `known`) | 11,970 | 77 s |
+
+The losses are identical to 05d3672 and to the bench model's `plan` loss, so the recovery
+change did not alter what the policy sees.
+
+- Slowest write: POST scans at 0.056 s (seed 101).
+- POST /plans took at most 0.053 s end to end.
+- Plan timing over 90 plans per quarter (maximum, seed 101 / 102): input build 21.7 / 26.9
+  ms, Plan 16.6 / 21.4 ms, Check 1.7 / 5.4 ms. The Baseline fallback never ran.
+
+These are single-client results. Load latency, restart time and compaction behaviour on this
+hash are the Verifier's measurements and are recorded in the room log and FACTORY.md.
+
+## End to end against the product 05d3672
 
 Same setup as above: an unmodified binary built from stage-4 at 05d3672
 (`CGO_ENABLED=0 GOPROXY=off go build -mod=readonly`), the service on CPUs 0-1 and the client
@@ -153,8 +177,8 @@ profile.
   ms, Plan 21.3 / 19.3 ms, Check 4.4 / 2.7 ms. The Baseline fallback never ran.
 
 These are single-client results. On the same hash the Verifier's hard pinned stage-3 burst
-(50 in flight) and full-volume test pass with no request over 1 s; their numbers are in the
-room log, not here.
+(50 in flight) and full-volume test passed in a clean host window with no request over 1 s;
+their numbers are in the room log, not here.
 
 ## Open
 
