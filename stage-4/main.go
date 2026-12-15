@@ -309,27 +309,26 @@ func (a *app) rebuildHistoryIndexes() {
 			}
 			return left.Sequence < right.Sequence
 		})
-		a.indexScanTransitions(dep, indexes)
+		a.indexScansForPackages(dep, indexes)
 	}
 }
 
-func (a *app) indexScanTransitions(dep string, indexes []int) {
-	previous := map[string]string{}
+// indexScansForPackages keeps every scan after a package first appears in the
+// deployment timeline. Which scans are transitions depends on the known cutoff:
+// a chronologically preceding scan may be excluded by acceptance sequence, so
+// a later scan that is redundant in the full timeline can still establish the
+// package version in a known prefix.
+func (a *app) indexScansForPackages(dep string, indexes []int) {
+	seen := map[string]struct{}{}
 	for _, index := range indexes {
 		scan := a.s.Scans[index]
-		for pkg, before := range previous {
-			if scan.Packages[pkg] != before {
-				key := deploymentPackageKey{deployment: dep, packageKey: pkg}
-				a.scansByPackage[key] = append(a.scansByPackage[key], index)
-			}
+		for pkg := range scan.Packages {
+			seen[pkg] = struct{}{}
 		}
-		for pkg, after := range scan.Packages {
-			if previous[pkg] != after {
-				key := deploymentPackageKey{deployment: dep, packageKey: pkg}
-				a.scansByPackage[key] = append(a.scansByPackage[key], index)
-			}
+		for pkg := range seen {
+			key := deploymentPackageKey{deployment: dep, packageKey: pkg}
+			a.scansByPackage[key] = append(a.scansByPackage[key], index)
 		}
-		previous = scan.Packages
 	}
 }
 
@@ -2392,7 +2391,7 @@ func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
 	for pkg := range packages {
 		delete(a.scansByPackage, deploymentPackageKey{deployment: id, packageKey: pkg})
 	}
-	a.indexScanTransitions(id, a.scansByDeployment[id])
+	a.indexScansForPackages(id, a.scansByDeployment[id])
 	if x.Day > a.s.Highest {
 		a.s.Highest = x.Day
 	}
@@ -2415,6 +2414,22 @@ func (a *app) replayExposurePair(dep, aid string, day int, cutoff uint64) []expo
 	}
 	pkg := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
 	scanIndexes := a.scansByPackage[deploymentPackageKey{deployment: dep, packageKey: pkg}]
+	return a.replayExposurePairFromScans(dep, aid, day, cutoff, scanIndexes)
+}
+
+// replayExposurePairUnindexed is the deliberately simple oracle for tests and
+// diagnostics. Production uses the package index; this replays the complete
+// deployment scan timeline so differential tests can detect an unsafe index.
+func (a *app) replayExposurePairUnindexed(dep, aid string, day int, cutoff uint64) []exposure {
+	return a.replayExposurePairFromScans(dep, aid, day, cutoff, a.scansByDeployment[dep])
+}
+
+func (a *app) replayExposurePairFromScans(dep, aid string, day int, cutoff uint64, scanIndexes []int) []exposure {
+	adv := a.s.Advisories[aid]
+	if adv == nil {
+		return nil
+	}
+	pkg := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
 	events := make([]pairReplayEvent, 0, len(scanIndexes)+len(adv.Amendments)+2)
 	for _, i := range scanIndexes {
 		scan := &a.s.Scans[i]

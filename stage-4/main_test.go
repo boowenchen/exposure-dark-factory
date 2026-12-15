@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -909,6 +912,307 @@ func TestLegacyImportsPreserveLastAcceptedSameDayScanInPlan(t *testing.T) {
 		})
 	}
 }
+
+func TestPackageScanIndexPreservesCutoffSpecificScanEvents(t *testing.T) {
+	a := &app{s: emptyState()}
+	a.s.Highest = 5
+	a.s.Deployments["d1"] = &deployment{ID: "d1", Packages: map[string]string{}}
+	a.s.Advisories["A1"] = &advisory{
+		ID: "A1", Ecosystem: "plain", Package: "libz", Day: 0, PublishedSeq: 1,
+		InitialRanges: []rangeJSON{{Fixed: testStringPtr("2.0.0")}},
+		RangeJSON:     []rangeJSON{{Fixed: testStringPtr("2.0.0")}}, Severity: 50,
+	}
+	// The day-3 late scan was accepted after the day-5 scan. Chronologically it
+	// makes the day-5 scan look redundant, but a known cutoff can exclude day 3
+	// while retaining day 5, so both records must remain in the package index.
+	a.s.Scans = []scanRecord{
+		{DeploymentID: "d1", Day: 5, Sequence: 2, Packages: map[string]string{"plain/libz": "1.2.0"}},
+		{DeploymentID: "d1", Day: 3, Sequence: 3, Packages: map[string]string{"plain/libz": "1.2.0"}},
+	}
+	a.s.MomentSequence = 3
+	a.rebuildHistoryIndexes()
+	got := a.knownExposuresAtBefore(5, 3)
+	if len(got) != 1 || got[0].Version != "1.2.0" || got[0].OpenedDay != 5 {
+		t.Fatalf("known prefix rows = %+v; want the day-5 version 1.2.0 exposure", got)
+	}
+}
+
+func TestOptimizedExposureViewsMatchUnindexedReplayRandomHistories(t *testing.T) {
+	const seedCount = 2000
+	packages := []string{"plain/libq", "plain/libz"}
+	versions := []string{"1.1.0", "1.2.0", "1.3.0", "2.1.0"}
+	for seed := int64(1); seed <= seedCount; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		a := &app{s: emptyState()}
+		a.s.Highest = 8
+		depIDs := []string{"d1", "d2"}
+		advIDs := []string{"A1", "A2"}
+		advPkg := map[string]string{"A1": packages[0], "A2": packages[1]}
+		for _, dep := range depIDs {
+			a.s.Deployments[dep] = &deployment{ID: dep, TeamID: "t1", Criticality: 3, Windows: []int{0, 1, 2, 3, 4, 5, 6}, Packages: map[string]string{}}
+			a.s.InitialDeployments[dep] = deploymentSnapshot{Criticality: 3, Windows: []int{0, 1, 2, 3, 4, 5, 6}}
+		}
+		seq := uint64(0)
+		for _, aid := range advIDs {
+			seq++
+			day := rng.Intn(3)
+			severity := 20 + rng.Intn(80)
+			a.s.Advisories[aid] = &advisory{
+				ID: aid, Ecosystem: "plain", Package: strings.TrimPrefix(advPkg[aid], "plain/"),
+				Day: day, PublishedSeq: seq, Severity: severity, InitialSeverity: severity, Likelihood: 100,
+				InitialRanges: []rangeJSON{{Introduced: testStringPtr("1.0.0"), Fixed: testStringPtr("2.0.0")}},
+				RangeJSON:     []rangeJSON{{Introduced: testStringPtr("1.0.0"), Fixed: testStringPtr("2.0.0")}},
+			}
+		}
+		// Same-day and late scans are accepted in a separate sequence from their
+		// event days. Complete package maps also exercise package removals.
+		for i := 0; i < 8; i++ {
+			seq++
+			pkgs := map[string]string{}
+			for _, pkg := range packages {
+				if rng.Intn(3) != 0 {
+					pkgs[pkg] = versions[rng.Intn(len(versions))]
+				}
+			}
+			a.s.Scans = append(a.s.Scans, scanRecord{DeploymentID: depIDs[rng.Intn(len(depIDs))], Day: rng.Intn(9), Sequence: seq, Packages: pkgs})
+		}
+		for _, aid := range advIDs {
+			adv := a.s.Advisories[aid]
+			for i := 0; i < 2; i++ {
+				seq++
+				day := adv.Day + rng.Intn(9-adv.Day)
+				severity := 20 + rng.Intn(80)
+				adv.Amendments = append(adv.Amendments, amendmentRecord{
+					Day: day, Sequence: seq,
+					Ranges:   []rangeJSON{{Introduced: testStringPtr("1.0.0"), Fixed: testStringPtr(versions[1+rng.Intn(3)])}},
+					Severity: &severity,
+				})
+			}
+			if rng.Intn(3) == 0 {
+				seq++
+				day := adv.Day + rng.Intn(9-adv.Day)
+				adv.WithdrawnDay = &day
+				adv.WithdrawnSeq = seq
+			}
+			if rng.Intn(2) == 0 {
+				seq++
+				day := adv.Day + rng.Intn(9-adv.Day)
+				adv.Exploited = &day
+				adv.ExploitedSeq = seq
+			}
+		}
+		for i := 0; i < 3; i++ {
+			seq++
+			crit := rng.Intn(5) + 1
+			change := changeRecord{DeploymentID: depIDs[rng.Intn(len(depIDs))], Day: rng.Intn(9), Sequence: seq}
+			if rng.Intn(2) == 0 {
+				change.Criticality = &crit
+			}
+			if rng.Intn(2) == 0 {
+				windows := []int{rng.Intn(7)}
+				change.Windows = &windows
+			}
+			a.s.Changes = append(a.s.Changes, change)
+		}
+		for i := 0; i < 3; i++ {
+			seq++
+			a.s.Acceptances = append(a.s.Acceptances, acceptanceRecord{
+				DeploymentID: depIDs[rng.Intn(len(depIDs))], AdvisoryID: advIDs[rng.Intn(len(advIDs))],
+				From: rng.Intn(9), Until: 9, Sequence: seq,
+			})
+		}
+		a.s.MomentSequence = seq
+		a.rebuildHistoryIndexes()
+		for _, dep := range depIDs {
+			for _, aid := range advIDs {
+				pair := exposurePairKey{deployment: dep, advisory: aid}
+				a.exposureHistoryByPair[pair] = a.replayExposurePairUnindexed(dep, aid, 8, ^uint64(0))
+			}
+		}
+		for day := 0; day <= 8; day++ {
+			want := referenceIntervalsAt(a, day)
+			if got := a.exposureIntervalsAt(day); !sameExposureRows(got, want) {
+				t.Fatalf("seed=%d as_of=%d optimized intervals differ from full replay\ngot=%+v\nwant=%+v", seed, day, got, want)
+			}
+			for cutoff := uint64(1); cutoff <= seq+1; cutoff++ {
+				want := referenceActiveRows(a, depIDs, advIDs, day, cutoff)
+				world := a.buildKnownWorld(day, cutoff)
+				if world == nil || !sameExposureRows(world.rows, want) {
+					t.Fatalf("seed=%d as_of=%d cutoff=%d optimized known view differs from full replay\ngot=%+v\nwant=%+v", seed, day, cutoff, world, want)
+				}
+				if !sameDecoratedRows(a, world.rows, want, day, cutoff) {
+					t.Fatalf("seed=%d as_of=%d cutoff=%d decorated known view differs from full replay", seed, day, cutoff)
+				}
+				views := a.deploymentViewsAtBefore(day, cutoff)
+				for _, dep := range depIDs {
+					if !sameDeploymentView(views[dep], referenceDeploymentView(a, dep, day, cutoff)) {
+						t.Fatalf("seed=%d as_of=%d cutoff=%d deployment %s differs from partial-change replay", seed, day, cutoff, dep)
+					}
+				}
+			}
+		}
+	}
+}
+
+func referenceActiveRows(a *app, depIDs, advIDs []string, day int, cutoff uint64) []exposure {
+	var rows []exposure
+	for _, dep := range depIDs {
+		for _, aid := range advIDs {
+			segments := a.replayExposurePairUnindexed(dep, aid, day, cutoff)
+			for i, e := range segments {
+				start := e.OpenedDay
+				if i > 0 && segments[i-1].OpenedDay == e.OpenedDay && segments[i-1].ClosedDay != nil {
+					start = *segments[i-1].ClosedDay
+				}
+				if start <= day && (e.ClosedDay == nil || day < *e.ClosedDay) {
+					rows = append(rows, e)
+				}
+			}
+		}
+	}
+	return rows
+}
+
+func referenceIntervalsAt(a *app, day int) []exposure {
+	var rows []exposure
+	for _, segments := range a.exposureHistoryByPair {
+		var previous exposure
+		var active *exposure
+		hasPrevious := false
+		for i := range segments {
+			e := segments[i]
+			start := e.OpenedDay
+			if hasPrevious && previous.OpenedDay == e.OpenedDay && previous.ClosedDay != nil {
+				start = *previous.ClosedDay
+			}
+			previous, hasPrevious = e, true
+			if start <= day {
+				if e.ClosedDay == nil || day < *e.ClosedDay {
+					copy := e
+					active = &copy
+				} else {
+					active = nil
+				}
+			}
+		}
+		if active != nil {
+			rows = append(rows, *active)
+		}
+	}
+	return rows
+}
+
+func sameDecoratedRows(a *app, got, want []exposure, day int, cutoff uint64) bool {
+	type visible struct {
+		DeploymentID, AdvisoryID, Version string
+		OpenedDay, FixBy                  int
+		Exploited, Overdue                bool
+		AcceptedUntil                     *int
+	}
+	decorate := func(rows []exposure) []visible {
+		out := make([]visible, 0, len(rows))
+		for _, e := range rows {
+			adv := a.advisoryAtBefore(e.AdvisoryID, day, cutoff)
+			if adv == nil {
+				continue
+			}
+			fixBy := e.OpenedDay + severityDelay(adv.Severity)
+			accepted := a.acceptedUntilBefore(e.DeploymentID, e.AdvisoryID, day, cutoff)
+			exploited := adv.Exploited != nil && adv.ExploitedSeq < cutoff && *adv.Exploited <= day
+			out = append(out, visible{DeploymentID: e.DeploymentID, AdvisoryID: e.AdvisoryID, Version: e.Version,
+				OpenedDay: e.OpenedDay, FixBy: fixBy, Exploited: exploited, Overdue: day > fixBy && accepted == nil, AcceptedUntil: accepted})
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].DeploymentID != out[j].DeploymentID {
+				return out[i].DeploymentID < out[j].DeploymentID
+			}
+			return out[i].AdvisoryID < out[j].AdvisoryID
+		})
+		return out
+	}
+	return reflect.DeepEqual(decorate(got), decorate(want))
+}
+
+func referenceDeploymentView(a *app, id string, day int, cutoff uint64) *deployment {
+	base, ok := a.s.InitialDeployments[id]
+	if !ok {
+		base = deploymentSnapshot{Criticality: a.s.Deployments[id].Criticality, Windows: a.s.Deployments[id].Windows}
+	}
+	view := &deployment{ID: id, TeamID: a.s.Deployments[id].TeamID, Criticality: base.Criticality, Windows: append([]int(nil), base.Windows...), Packages: map[string]string{}}
+	var lastScan *scanRecord
+	for _, scan := range a.s.Scans {
+		if scan.DeploymentID == id && scan.Day <= day && scan.Sequence < cutoff && (lastScan == nil || scan.Day > lastScan.Day || scan.Day == lastScan.Day && scan.Sequence >= lastScan.Sequence) {
+			lastScan = &scan
+		}
+	}
+	if lastScan != nil {
+		view.Packages = clonePackages(lastScan.Packages)
+		scanDay := lastScan.Day
+		view.LastScan = &scanDay
+	} else if len(a.scansByDeployment[id]) == 0 {
+		view.Packages = clonePackages(a.s.Deployments[id].Packages)
+	}
+	var crit, windows *changeRecord
+	for i := range a.s.Changes {
+		change := &a.s.Changes[i]
+		if change.DeploymentID != id || change.Day > day || change.Sequence >= cutoff {
+			continue
+		}
+		newer := func(old *changeRecord) bool {
+			return old == nil || change.Day > old.Day || change.Day == old.Day && change.Sequence >= old.Sequence
+		}
+		if change.Criticality != nil && newer(crit) {
+			crit = change
+		}
+		if change.Windows != nil && newer(windows) {
+			windows = change
+		}
+	}
+	if crit != nil {
+		view.Criticality = *crit.Criticality
+	}
+	if windows != nil {
+		view.Windows = append([]int(nil), (*windows.Windows)...)
+	}
+	return view
+}
+
+func sameDeploymentView(left, right *deployment) bool {
+	if left == nil || right == nil || left.Criticality != right.Criticality || !reflect.DeepEqual(left.Windows, right.Windows) || !reflect.DeepEqual(left.Packages, right.Packages) {
+		return false
+	}
+	if left.LastScan == nil || right.LastScan == nil {
+		return left.LastScan == nil && right.LastScan == nil
+	}
+	return *left.LastScan == *right.LastScan
+}
+
+func sameExposureRows(left, right []exposure) bool {
+	key := func(rows []exposure) {
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].DeploymentID != rows[j].DeploymentID {
+				return rows[i].DeploymentID < rows[j].DeploymentID
+			}
+			if rows[i].AdvisoryID != rows[j].AdvisoryID {
+				return rows[i].AdvisoryID < rows[j].AdvisoryID
+			}
+			return rows[i].OpenedDay < rows[j].OpenedDay
+		})
+	}
+	left = append([]exposure(nil), left...)
+	right = append([]exposure(nil), right...)
+	for i := range left {
+		left[i].ClosedDay = nil // closed_day is not part of the public exposure row.
+	}
+	for i := range right {
+		right[i].ClosedDay = nil
+	}
+	key(left)
+	key(right)
+	return reflect.DeepEqual(left, right)
+}
+
+func testStringPtr(value string) *string { return &value }
 
 func TestStage3ScanAndKnownFloorBounds(t *testing.T) {
 	a, err := openApp(t.TempDir())
