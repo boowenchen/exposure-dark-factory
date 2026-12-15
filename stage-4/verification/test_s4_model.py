@@ -86,7 +86,7 @@ def check_all_days(w, m, ctx):
         assert w.summary_({"as_of": a}) == m.summary(a), (ctx, "summary as_of", a)
 
 
-def run(seed, steps=70, late_share=0.25):
+def run(seed, steps=70, late_share=0.25, restart=None):
     rng = random.Random(seed)
     w = World()
     m = rm.Model(w.body)
@@ -104,8 +104,8 @@ def run(seed, steps=70, late_share=0.25):
     for s in range(steps):
         if rng.random() < 0.55:
             day = max(day, m.highest) + rng.choice((0, 0, 1, 1, 2, 4))
-        kind = rng.choices(["scan", "advise", "amend", "withdraw", "flag", "accept", "change", "release", "stale", "reimport"],
-                           [30, 12, 12, 5, 8, 15, 9, 3, 4, 2 if os.environ.get("NO_REIMPORT") is None else 0])[0]
+        kind = rng.choices(["scan", "advise", "amend", "withdraw", "flag", "accept", "change", "release", "stale", "reimport", "kill"],
+                           [30, 12, 12, 5, 8, 15, 9, 3, 4, 2 if os.environ.get("NO_REIMPORT") is None else 0, 4 if restart else 0])[0]
         hi = m.highest
         if kind == "scan":
             d = day
@@ -172,6 +172,10 @@ def run(seed, steps=70, late_share=0.25):
             r = w.http.post("/_test/import", json=doc)
             assert r.status_code == 204, (ctx(s, "reimport"), r.text[:200])
             check_views(w, m, rng, ctx(s, "views after reimport"))
+        elif kind == "kill":
+            restart()                      # SIGKILL and restart: every view must be identical afterwards
+            check_views(w, m, rng, ctx(s, "views after kill -9"))
+            check_all_days(w, m, ctx(s, "all days after kill -9"))
         elif kind == "release":
             pkg, ver = rng.choice(PKGS), f"3.{rng.randint(0, 5)}.0"
             r = w.release(pkg, ver, day)
@@ -191,3 +195,9 @@ def run(seed, steps=70, late_share=0.25):
 @pytest.mark.parametrize("seed", range(1, 13 + int(os.environ.get("EXTRA_SEEDS", "0"))))
 def test_random_history_matches_reference_model(seed):
     run(seed)
+
+
+@pytest.mark.parametrize("seed", range(101, 109 + int(os.environ.get("EXTRA_KILL_SEEDS", "0"))))
+def test_random_history_with_kill9_restarts(seed, restart):
+    """the same random histories, with kill -9 and restart at random points"""
+    run(seed, steps=90, restart=restart)
