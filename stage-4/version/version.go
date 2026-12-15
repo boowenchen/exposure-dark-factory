@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type Ecosystem string
@@ -24,18 +25,61 @@ func Compare(e Ecosystem, a, b string) (int, error) {
 	if !ValidEcosystem(e) {
 		return 0, fmt.Errorf("invalid ecosystem")
 	}
-	pa, err := parse(e, a)
+	pa, err := parseCached(e, a)
 	if err != nil {
 		return 0, err
 	}
-	pb, err := parse(e, b)
+	pb, err := parseCached(e, b)
 	if err != nil {
 		return 0, err
 	}
 	return cmpParsed(e, pa, pb), nil
 }
 
-func Validate(e Ecosystem, s string) error { _, err := parse(e, s); return err }
+func Validate(e Ecosystem, s string) error { _, err := parseCached(e, s); return err }
+
+type parseCacheKey struct {
+	ecosystem Ecosystem
+	text      string
+}
+
+const parseCacheLimit = 8192
+
+var parseCache = struct {
+	sync.RWMutex
+	entries map[parseCacheKey]parsed
+	keys    []parseCacheKey
+	next    int
+}{entries: make(map[parseCacheKey]parsed, parseCacheLimit), keys: make([]parseCacheKey, parseCacheLimit)}
+
+func parseCached(e Ecosystem, s string) (parsed, error) {
+	key := parseCacheKey{ecosystem: e, text: s}
+	parseCache.RLock()
+	p, ok := parseCache.entries[key]
+	parseCache.RUnlock()
+	if ok {
+		return p, nil
+	}
+	p, err := parse(e, s)
+	if err != nil {
+		return parsed{}, err
+	}
+	parseCache.Lock()
+	if existing, exists := parseCache.entries[key]; exists {
+		p = existing
+	} else if len(parseCache.entries) < parseCacheLimit {
+		parseCache.entries[key] = p
+		parseCache.keys[len(parseCache.entries)-1] = key
+	} else {
+		old := parseCache.keys[parseCache.next]
+		delete(parseCache.entries, old)
+		parseCache.entries[key] = p
+		parseCache.keys[parseCache.next] = key
+		parseCache.next = (parseCache.next + 1) % parseCacheLimit
+	}
+	parseCache.Unlock()
+	return p, nil
+}
 
 type parsed struct {
 	epoch              int64

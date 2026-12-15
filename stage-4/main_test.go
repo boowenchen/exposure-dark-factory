@@ -420,7 +420,8 @@ func TestKnownCutoffExcludesFlagAcceptedAfterBoundary(t *testing.T) {
 }
 
 func TestLateCurrentScanOpensPlanExposureOnPublicationDay(t *testing.T) {
-	a, err := openApp(t.TempDir())
+	dir := t.TempDir()
+	a, err := openApp(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,6 +447,23 @@ func TestLateCurrentScanOpensPlanExposureOnPublicationDay(t *testing.T) {
 	in, _ := a.policyInput(8, 0)
 	if len(in.Exposures) != 1 || in.Exposures[0].OpenedDay != 8 {
 		t.Fatalf("plan exposures = %+v; want exposure opened on day 8", in.Exposures)
+	}
+	post("/releases", "r3", `{"package":"pad","version":"1.0.0","day":10}`, "feed", 201)
+	post("/deployments/d1/scans", "s2", `{"day":10,"packages":[{"package":"libz","version":"1.0.0"}]}`, "scan", 200)
+	post("/releases", "r4", `{"package":"pad","version":"1.1.0","day":12}`, "feed", 201)
+	post("/deployments/d1/scans", "s3", `{"day":6,"packages":[{"package":"libz","version":"1.0.0"}]}`, "scan", 200)
+	if got := a.s.Exposures["d1/A1"]; got.OpenedDay != 8 || !validState(&a.s) {
+		t.Fatalf("late scan current state = %+v; stateValid=%v; want opened_day 8 and valid state", got, validState(&a.s))
+	}
+	if err := a.close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = openApp(dir)
+	if err != nil {
+		t.Fatalf("reopen after late scan: %v", err)
+	}
+	if got := a.s.Exposures["d1/A1"]; got.OpenedDay != 8 {
+		t.Fatalf("reopened current exposure = %+v; want opened_day 8", got)
 	}
 }
 

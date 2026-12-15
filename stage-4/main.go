@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"exposure/policy"
@@ -1969,17 +1970,45 @@ func (a *app) reconcile(dep string, day int) {
 }
 
 func (a *app) rebuildCurrentExposuresForDeployment(dep string, day int) {
-	for key, e := range a.s.Exposures {
-		if e.DeploymentID == dep {
-			delete(a.s.Exposures, key)
-		}
+	if a.openExposureHistory == nil {
+		a.rebuildHistoryIndexes()
 	}
+	current := make(map[string]exposure)
 	for _, e := range a.exposuresAtBeforeDeployment(day, ^uint64(0), dep) {
 		if adv := a.advisoryAt(e.AdvisoryID, day); adv != nil {
 			e.FixBy = e.OpenedDay + severityDelay(adv.Severity)
 		}
 		e.AcceptedUntil = a.acceptedUntil(dep, e.AdvisoryID, day)
-		a.s.Exposures[exposureKey(dep, e.AdvisoryID)] = e
+		current[e.AdvisoryID] = e
+	}
+	for key, old := range a.s.Exposures {
+		if old.DeploymentID == dep {
+			delete(a.s.Exposures, key)
+		}
+	}
+	for i := range a.s.ExposureHistory {
+		old := &a.s.ExposureHistory[i]
+		if old.DeploymentID != dep || old.ClosedDay != nil {
+			continue
+		}
+		key := exposureKey(dep, old.AdvisoryID)
+		if e, ok := current[old.AdvisoryID]; ok {
+			old.OpenedDay = e.OpenedDay
+			old.FixBy = e.FixBy
+			old.Version = e.Version
+			a.s.Exposures[key] = e
+			delete(current, old.AdvisoryID)
+		} else {
+			closed := day
+			old.ClosedDay = &closed
+			delete(a.openExposureHistory, key)
+		}
+	}
+	for aid, e := range current {
+		key := exposureKey(dep, aid)
+		a.s.Exposures[key] = e
+		a.openExposureHistory[key] = len(a.s.ExposureHistory)
+		a.s.ExposureHistory = append(a.s.ExposureHistory, e)
 	}
 }
 
@@ -2680,11 +2709,24 @@ func (a *app) plan(w http.ResponseWriter, b []byte) {
 		fail(w, 409, "already_planned")
 		return
 	}
+	profile := os.Getenv("PLAN_TIMING") == "1"
+	inputStarted := time.Now()
 	in, releaseText := a.policyInput(x.Day, x.Slots)
+	inputTime := time.Since(inputStarted)
+	planStarted := time.Now()
 	ups := policy.Plan(in)
+	planTime := time.Since(planStarted)
+	checkStarted := time.Now()
 	checkErr := policy.Check(in, ups)
+	checkTime := time.Since(checkStarted)
+	baselineTime := time.Duration(0)
 	if checkErr != nil && !errors.Is(checkErr, policy.ErrUndecided) {
+		baselineStarted := time.Now()
 		ups = policy.Baseline(in)
+		baselineTime = time.Since(baselineStarted)
+	}
+	if profile {
+		log.Printf("plan timing day=%d input=%s plan=%s check=%s baseline=%s", x.Day, inputTime, planTime, checkTime, baselineTime)
 	}
 	out := []map[string]any{}
 	for _, u := range ups {
