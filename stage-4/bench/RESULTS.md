@@ -108,10 +108,31 @@ so it cannot catch this. The fault is in the product's change application and is
 the Implementer. Up to day 64, across 65 plans: input build max 39.6 ms, Plan max 13.0 ms,
 Check max 1.3 ms, slowest request a scan at 0.152 s.
 
+## End to end against the product 6bfb7d0 (DEFECT 8 fixed)
+
+Same setup as the 8777b6a run: seed 101 `standard`, an unmodified binary
+(`-mod=readonly`, CGO off), the service on CPUs 0-1 and the client on CPUs 2-3, a fresh
+`DATA_DIR`, through heavy, with `PLAN_TIMING=1`.
+
+| Seed | Profile | Product loss | Sim plan loss | Ratio vs baseline | Audit | Slowest request | Calls | Wall time |
+|---|---|---|---|---|---|---|---|---|
+| 101 | standard | 107,084,988 | 107,084,988 | 0.486 | pass | 0.329 s (GET exposures, `as_of` + `known`) | 11,317 | 83 s |
+
+The full quarter played: 90 plans, and `world_4.audit` passed. The product loss again equals
+the bench model's `plan` loss exactly.
+
+- Slowest write: POST acceptances at 0.231 s. Then POST scans at 0.173 s, POST releases at
+  0.136 s and POST changes at 0.131 s. On 8777b6a a scan had taken 0.932 s.
+- Plan timing over 90 plans (maximum): input build 48.2 ms, Plan 14.3 ms, Check 1.7 ms. The
+  Baseline fallback never ran.
+
+These are single-client results. The Verifier's burst of 50 (DEFECT 7 tails) is still open on
+this hash.
+
 ## Open
 
-- Rerun this e2e with the full `world_4.audit` on the hash that fixes DEFECT 8 and the read
-  queueing (DEFECT 7).
+- DEFECT 7: `known` and current reads have tails over 1 s with 50 requests in flight.
+  The Implementer owns it. Rerun this e2e on the final hash.
 - Baseline hits the node limit on some world_4 days (12 of 90 on seed 102 interrupted). It
   stays legal (0 invalid), but on those days it may close less than the uncut starting policy
   would.
