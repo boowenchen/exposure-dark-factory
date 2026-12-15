@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"exposure/policy"
 )
 
 func TestViaRootlessCycleSerializesEmptyArrays(t *testing.T) {
@@ -748,6 +750,161 @@ func TestStage4ExportImportPreservesAmendWithdrawAndSinceFlag(t *testing.T) {
 				t.Fatal(err)
 			} else if !bytes.Equal(blob, again) {
 				t.Fatalf("export changed across round trip for %s", scenario)
+			}
+		})
+	}
+}
+
+func TestExportImportPreservesSameDayExposureTimelineAndLaterLateScan(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[{"team_id":"t1","token":"team"}],"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":3,"windows":[0,1,2,3,4,5,6]}],"feed_token":"feed","scanner_token":"scan","ops_token":"ops"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+	}
+	post := func(path, key, body string) {
+		t.Helper()
+		h := http.Header{"Authorization": []string{"Bearer feed"}, "Idempotency-Key": []string{key}}
+		token := "feed"
+		if strings.Contains(path, "/scans") {
+			token = "scan"
+			h.Set("Authorization", "Bearer scan")
+		}
+		status := 201
+		if token == "scan" {
+			status = 200
+		}
+		if got := requestApp(t, a, "POST", path, h, body); got.Code != status {
+			t.Fatalf("POST %s = %d %s; want %d", path, got.Code, got.Body.String(), status)
+		}
+	}
+	for i, v := range []string{"1.2.0", "1.3.0", "1.10.0"} {
+		post("/releases", fmt.Sprintf("r%d", i), fmt.Sprintf(`{"package":"libz","version":%q,"day":0}`, v))
+	}
+	post("/advisories", "a1", `{"advisory_id":"A1","package":"libz","ranges":[{"introduced":"1.0.0","fixed":"2.0.0"}],"severity":50,"likelihood":10,"day":0}`)
+	post("/deployments/d1/scans", "s1", `{"day":1,"packages":[{"package":"libz","version":"1.3.0"}]}`)
+	post("/deployments/d1/scans", "s2", `{"day":2,"packages":[{"package":"libz","version":"1.2.0"}]}`)
+	post("/deployments/d1/scans", "s3", `{"day":2,"packages":[{"package":"libz","version":"1.10.0"}]}`)
+	post("/releases", "r4", `{"package":"pad","version":"1.0.0","day":6}`)
+	ops := http.Header{"Authorization": []string{"Bearer ops"}}
+	versionAt := func(path string) string {
+		t.Helper()
+		got := requestApp(t, a, "GET", path, ops, "")
+		if got.Code != 200 {
+			t.Fatalf("GET %s = %d %s", path, got.Code, got.Body.String())
+		}
+		var response struct {
+			Exposures []struct {
+				DeploymentID string `json:"deployment_id"`
+				AdvisoryID   string `json:"advisory_id"`
+				Version      string `json:"version"`
+			} `json:"exposures"`
+		}
+		if err := json.Unmarshal(got.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range response.Exposures {
+			if e.DeploymentID == "d1" && e.AdvisoryID == "A1" {
+				return e.Version
+			}
+		}
+		return ""
+	}
+	for _, path := range []string{"/exposures?as_of=1", "/exposures?as_of=1&known=5"} {
+		if got := versionAt(path); got != "1.3.0" {
+			t.Fatalf("%s version before export = %q, want 1.3.0", path, got)
+		}
+	}
+	blob, err := json.Marshal(a.exportState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := requestApp(t, a, "POST", "/_test/import", nil, string(blob)); got.Code != 204 {
+		t.Fatalf("import own export = %d %s", got.Code, got.Body.String())
+	}
+	for _, path := range []string{"/exposures?as_of=1", "/exposures?as_of=1&known=5"} {
+		if got := versionAt(path); got != "1.3.0" {
+			t.Fatalf("%s version after round trip = %q, want 1.3.0", path, got)
+		}
+	}
+	// A still later accepted request carries a late scan. Current as_of must
+	// incorporate it, while known=5 remains at the pre-cutoff event prefix.
+	h := http.Header{"Authorization": []string{"Bearer scan"}, "Idempotency-Key": []string{"s4"}}
+	if got := requestApp(t, a, "POST", "/deployments/d1/scans", h, `{"day":1,"packages":[{"package":"libz","version":"1.2.0"}]}`); got.Code != 200 {
+		t.Fatalf("late scan = %d %s", got.Code, got.Body.String())
+	}
+	if got := versionAt("/exposures?as_of=1"); got != "1.2.0" {
+		t.Fatalf("current as_of after late scan = %q, want 1.2.0", got)
+	}
+	if got := versionAt("/exposures?as_of=1&known=5"); got != "1.3.0" {
+		t.Fatalf("known prefix after late scan = %q, want 1.3.0", got)
+	}
+}
+
+func TestLegacyImportsPreserveLastAcceptedSameDayScanInPlan(t *testing.T) {
+	for _, schema := range []int{0, 3, 4} {
+		t.Run(fmt.Sprintf("schema_%d", schema), func(t *testing.T) {
+			a, err := openApp(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = a.close() })
+			reset := `{"teams":[{"team_id":"t1","token":"team"}],"deployments":[{"deployment_id":"d3","team_id":"t1","criticality":3,"windows":[0,1,2,3,4,5,6]}],"feed_token":"feed","scanner_token":"scan","ops_token":"ops"}`
+			if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+				t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+			}
+			for i, v := range []string{"0.1.1", "0.2.2", "2.3.2"} {
+				h := http.Header{"Authorization": []string{"Bearer feed"}, "Idempotency-Key": []string{fmt.Sprintf("r%d", i)}}
+				body := fmt.Sprintf(`{"package":"lib0","version":%q,"day":0}`, v)
+				if got := requestApp(t, a, "POST", "/releases", h, body); got.Code != 201 {
+					t.Fatalf("release %s = %d %s", v, got.Code, got.Body.String())
+				}
+			}
+			for i, v := range []string{"0.1.1", "2.3.2"} {
+				h := http.Header{"Authorization": []string{"Bearer scan"}, "Idempotency-Key": []string{fmt.Sprintf("s%d", i)}}
+				body := fmt.Sprintf(`{"day":14,"packages":[{"package":"lib0","version":%q}]}`, v)
+				if got := requestApp(t, a, "POST", "/deployments/d3/scans", h, body); got.Code != 200 {
+					t.Fatalf("scan %s = %d %s", v, got.Code, got.Body.String())
+				}
+			}
+			state := a.exportState()
+			state.SchemaVersion = schema
+			if schema == 0 { // stage-1/2: no moment sequence or derived stage-3 indexes.
+				state.InitialDeployments = nil
+				state.ReleaseRecords = nil
+				state.Yanks = nil
+				state.Freezes = nil
+				state.Acceptances = nil
+				state.KnownEvents = nil
+				state.MomentSequence = 0
+				for i := range state.Scans {
+					state.Scans[i].Sequence = 0
+				}
+			}
+			blob, err := json.Marshal(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := requestApp(t, a, "POST", "/_test/import", nil, string(blob)); got.Code != 204 {
+				t.Fatalf("import schema %d = %d %s", schema, got.Code, got.Body.String())
+			}
+			in, texts := a.policyInput(15, 1)
+			pkg := policy.Pkg{Ecosystem: "plain", Name: "lib0"}
+			dep := in.Deployments["d3"]
+			if dep == nil {
+				t.Fatal("deployment missing from plan input")
+			}
+			if got := texts[pkg][dep.Packages[pkg]]; got != "2.3.2" {
+				t.Fatalf("schema %d plan input version = %q, want the latest accepted same-day scan 2.3.2", schema, got)
+			}
+			h := http.Header{"Authorization": []string{"Bearer ops"}, "Idempotency-Key": []string{"plan"}}
+			if got := requestApp(t, a, "POST", "/plans", h, `{"day":15,"slots":1}`); got.Code != 201 {
+				t.Fatalf("plan schema %d = %d %s", schema, got.Code, got.Body.String())
+			} else if strings.Contains(got.Body.String(), `"version":"0.2.2"`) {
+				t.Fatalf("schema %d plan proposed downgrade: %s", schema, got.Body.String())
 			}
 		})
 	}

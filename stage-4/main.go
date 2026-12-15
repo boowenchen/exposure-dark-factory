@@ -280,8 +280,6 @@ func (a *app) rebuildHistoryIndexes() {
 	for i, scan := range a.s.Scans {
 		a.scansByDeployment[scan.DeploymentID] = append(a.scansByDeployment[scan.DeploymentID], i)
 		for pkg := range scan.Packages {
-			key := deploymentPackageKey{deployment: scan.DeploymentID, packageKey: pkg}
-			a.scansByPackage[key] = append(a.scansByPackage[key], i)
 			if a.deploymentsByPkg[pkg] == nil {
 				a.deploymentsByPkg[pkg] = make(map[string]struct{})
 			}
@@ -303,10 +301,35 @@ func (a *app) rebuildHistoryIndexes() {
 	for pkg := range a.advisoriesByPkg {
 		sort.Strings(a.advisoriesByPkg[pkg])
 	}
-	for _, indexes := range a.scansByDeployment {
+	for dep, indexes := range a.scansByDeployment {
 		sort.SliceStable(indexes, func(i, j int) bool {
-			return a.s.Scans[indexes[i]].Day < a.s.Scans[indexes[j]].Day
+			left, right := a.s.Scans[indexes[i]], a.s.Scans[indexes[j]]
+			if left.Day != right.Day {
+				return left.Day < right.Day
+			}
+			return left.Sequence < right.Sequence
 		})
+		a.indexScanTransitions(dep, indexes)
+	}
+}
+
+func (a *app) indexScanTransitions(dep string, indexes []int) {
+	previous := map[string]string{}
+	for _, index := range indexes {
+		scan := a.s.Scans[index]
+		for pkg, before := range previous {
+			if scan.Packages[pkg] != before {
+				key := deploymentPackageKey{deployment: dep, packageKey: pkg}
+				a.scansByPackage[key] = append(a.scansByPackage[key], index)
+			}
+		}
+		for pkg, after := range scan.Packages {
+			if previous[pkg] != after {
+				key := deploymentPackageKey{deployment: dep, packageKey: pkg}
+				a.scansByPackage[key] = append(a.scansByPackage[key], index)
+			}
+		}
+		previous = scan.Packages
 	}
 }
 
@@ -1334,36 +1357,15 @@ func (a *app) exportState() storedState {
 	s := a.s
 	s.SchemaVersion = 4
 	s.ExposureHistory = a.exposureHistoryRows()
-	sort.Slice(s.ExposureHistory, func(i, j int) bool {
+	// Keep the per-pair timeline order produced by replay. Closed day and version
+	// are not a total chronology: multiple transitions can happen on the same
+	// day, and sorting those rows changes as_of/known results after re-import.
+	sort.SliceStable(s.ExposureHistory, func(i, j int) bool {
 		left, right := s.ExposureHistory[i], s.ExposureHistory[j]
 		if left.DeploymentID != right.DeploymentID {
 			return left.DeploymentID < right.DeploymentID
 		}
-		if left.AdvisoryID != right.AdvisoryID {
-			return left.AdvisoryID < right.AdvisoryID
-		}
-		if left.OpenedDay != right.OpenedDay {
-			return left.OpenedDay < right.OpenedDay
-		}
-		if left.ClosedDay == nil && right.ClosedDay != nil {
-			return false
-		}
-		if left.ClosedDay != nil && right.ClosedDay == nil {
-			return true
-		}
-		if left.ClosedDay != nil && right.ClosedDay != nil && *left.ClosedDay != *right.ClosedDay {
-			return *left.ClosedDay < *right.ClosedDay
-		}
-		if left.Version != right.Version {
-			return left.Version < right.Version
-		}
-		if left.Ecosystem != right.Ecosystem {
-			return left.Ecosystem < right.Ecosystem
-		}
-		if left.Package != right.Package {
-			return left.Package < right.Package
-		}
-		return left.FixBy < right.FixBy
+		return left.AdvisoryID < right.AdvisoryID
 	})
 	return s
 }
@@ -2371,18 +2373,30 @@ func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
 		}
 		return left.Sequence < right.Sequence
 	})
-	for pkg := range next {
-		key := deploymentPackageKey{deployment: id, packageKey: pkg}
-		a.scansByPackage[key] = append(a.scansByPackage[key], inserted)
+	changedPackages := a.changedScanPackages(id, inserted)
+	for pkg := range changedPackages {
 		if a.deploymentsByPkg[pkg] == nil {
 			a.deploymentsByPkg[pkg] = make(map[string]struct{})
 		}
 		a.deploymentsByPkg[pkg][id] = struct{}{}
 	}
+	// A late insertion can change whether its immediate successor is a package
+	// transition. Re-index this deployment's short scan timeline so pair replay
+	// sees exactly the same state changes as a full replay.
+	packages := make(map[string]struct{})
+	for _, index := range a.scansByDeployment[id] {
+		for pkg := range a.s.Scans[index].Packages {
+			packages[pkg] = struct{}{}
+		}
+	}
+	for pkg := range packages {
+		delete(a.scansByPackage, deploymentPackageKey{deployment: id, packageKey: pkg})
+	}
+	a.indexScanTransitions(id, a.scansByDeployment[id])
 	if x.Day > a.s.Highest {
 		a.s.Highest = x.Day
 	}
-	a.rebuildPairsForPackages(id, a.changedScanPackages(id, inserted))
+	a.rebuildPairsForPackages(id, changedPackages)
 	writeJSON(w, 200, map[string]any{"deployment": a.deploymentJSON(d)})
 }
 
@@ -2400,8 +2414,9 @@ func (a *app) replayExposurePair(dep, aid string, day int, cutoff uint64) []expo
 		return nil
 	}
 	pkg := packageKey(ecosystemField(adv.Ecosystem), adv.Package)
-	events := make([]pairReplayEvent, 0, len(a.scansByDeployment[dep])+len(adv.Amendments)+2)
-	for _, i := range a.scansByDeployment[dep] {
+	scanIndexes := a.scansByPackage[deploymentPackageKey{deployment: dep, packageKey: pkg}]
+	events := make([]pairReplayEvent, 0, len(scanIndexes)+len(adv.Amendments)+2)
+	for _, i := range scanIndexes {
 		scan := &a.s.Scans[i]
 		if scan.Day <= day && scan.Sequence < cutoff {
 			events = append(events, pairReplayEvent{day: scan.Day, seq: scan.Sequence, kind: 's', version: scan.Packages[pkg]})
@@ -2531,6 +2546,10 @@ func (a *app) changedScanPackages(dep string, inserted int) map[string]struct{} 
 		previous = a.s.Scans[indexes[position-1]].Packages
 	}
 	current := a.s.Scans[inserted].Packages
+	var next map[string]string
+	if position >= 0 && position+1 < len(indexes) {
+		next = a.s.Scans[indexes[position+1]].Packages
+	}
 	changed := make(map[string]struct{})
 	for pkg, version := range previous {
 		if current[pkg] != version {
@@ -2539,6 +2558,18 @@ func (a *app) changedScanPackages(dep string, inserted int) map[string]struct{} 
 	}
 	for pkg, version := range current {
 		if previous[pkg] != version {
+			changed[pkg] = struct{}{}
+		}
+	}
+	// The old successor transition may have changed from a no-op to a change
+	// (or vice versa) after inserting this scan, so include both sides.
+	for pkg, version := range current {
+		if next[pkg] != version {
+			changed[pkg] = struct{}{}
+		}
+	}
+	for pkg, version := range next {
+		if current[pkg] != version {
 			changed[pkg] = struct{}{}
 		}
 	}
@@ -2662,7 +2693,7 @@ func (a *app) deploymentViewsAtBefore(day int, cutoff uint64) map[string]*deploy
 		var latest *scanRecord
 		for _, i := range a.scansByDeployment[id] {
 			scan := &a.s.Scans[i]
-			if scan.Day <= day && scan.Sequence < cutoff && (latest == nil || scan.Day > latest.Day || scan.Day == latest.Day && scan.Sequence > latest.Sequence) {
+			if scan.Day <= day && scan.Sequence < cutoff && (latest == nil || scan.Day > latest.Day || scan.Day == latest.Day && scan.Sequence >= latest.Sequence) {
 				latest = scan
 			}
 		}
@@ -2728,30 +2759,28 @@ func (a *app) exposureIntervalsAt(day int) []exposure {
 	// exposure. Each segment keeps the exposure's original OpenedDay, so its
 	// effective start is the previous segment's close. Select only the segment
 	// that was current at the end of the requested day.
-	rowsByPair := make(map[exposurePairKey]exposure, len(a.s.Exposures))
-	lastByPair := make(map[exposurePairKey]exposure, len(a.s.Exposures))
 	if a.exposureHistoryByPair == nil {
 		a.rebuildHistoryIndexes()
 	}
-	for key, segments := range a.exposureHistoryByPair {
-		for _, e := range segments {
-			start := e.OpenedDay
-			if prev, ok := lastByPair[key]; ok && prev.OpenedDay == e.OpenedDay && prev.ClosedDay != nil {
-				start = *prev.ClosedDay
+	rows := make([]exposure, 0, len(a.s.Exposures))
+	for _, segments := range a.exposureHistoryByPair {
+		// Effective starts are nondecreasing within the ordered pair timeline.
+		// Find the last segment that had begun by `day`; unlike rebuilding two
+		// all-pair maps, this performs only a logarithmic search per pair.
+		idx := sort.Search(len(segments), func(i int) bool {
+			start := segments[i].OpenedDay
+			if i > 0 && segments[i-1].OpenedDay == segments[i].OpenedDay && segments[i-1].ClosedDay != nil {
+				start = *segments[i-1].ClosedDay
 			}
-			lastByPair[key] = e
-			if start <= day {
-				if e.ClosedDay == nil || day < *e.ClosedDay {
-					rowsByPair[key] = e
-				} else {
-					delete(rowsByPair, key)
-				}
-			}
+			return start > day
+		})
+		if idx == 0 {
+			continue
 		}
-	}
-	rows := make([]exposure, 0, len(rowsByPair))
-	for _, e := range rowsByPair {
-		rows = append(rows, e)
+		e := segments[idx-1]
+		if e.ClosedDay == nil || day < *e.ClosedDay {
+			rows = append(rows, e)
+		}
 	}
 	return rows
 }
