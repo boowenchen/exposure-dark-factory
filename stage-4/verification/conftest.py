@@ -102,3 +102,14 @@ def stage2():
     svc = Stage1Service(binary)
     yield svc
     svc.close()
+
+
+@pytest.fixture
+def stage3():
+    """EXPOSURE3_BIN: path of a stage-3 binary built from the sealed stage-3/ tree (see build_prev.sh)."""
+    binary = os.environ.get("EXPOSURE3_BIN")
+    if not binary or not os.path.exists(binary):
+        pytest.skip("EXPOSURE3_BIN not set (build stage-3/ from the sealed tree)")
+    svc = Stage1Service(binary)
+    yield svc
+    svc.close()
