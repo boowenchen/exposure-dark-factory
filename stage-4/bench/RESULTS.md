@@ -129,10 +129,35 @@ the bench model's `plan` loss exactly.
 These are single-client results. The Verifier's burst of 50 (DEFECT 7 tails) is still open on
 this hash.
 
+## End to end against the product 05d3672 (final candidate)
+
+Same setup as above: an unmodified binary built from stage-4 at 05d3672
+(`CGO_ENABLED=0 GOPROXY=off go build -mod=readonly`), the service on CPUs 0-1 and the client
+on CPUs 2-3, a fresh `DATA_DIR` per quarter, through heavy, with `PLAN_TIMING=1`. Requests
+were sequential. Two held-out quarters ran, each ending with `world_4.audit`.
+
+| Seed | Profile | Product loss | Sim plan loss | Sim baseline loss | Ratio | Audit | Slowest request | Calls | Wall time |
+|---|---|---|---|---|---|---|---|---|---|
+| 101 | standard | 107,084,988 | 107,084,988 | 220,210,916 | 0.486 | pass | 0.097 s (GET deployment, `as_of`) | 11,317 | 68 s |
+| 102 | interrupted | 176,746,848 | 176,746,848 | 511,163,313 | 0.346 | pass | 0.064 s (GET exposures, `as_of` + `known`) | 11,970 | 72 s |
+
+The product's loss equals the bench model's `plan` loss exactly on both quarters, so the
+product runs the policy on the same inputs the model gives it. That includes acceptances,
+late scans, amendments, withdrawals, `since` flags and failed upgrades in the `interrupted`
+profile.
+
+- Slowest write: POST scans at 0.051 s (seed 101). On 6bfb7d0 it was POST acceptances at
+  0.231 s; on 8777b6a a scan took 0.932 s.
+- POST /plans took at most 0.042 s end to end.
+- Plan timing over 90 plans per quarter (maximum, seed 101 / 102): input build 15.2 / 17.6
+  ms, Plan 21.3 / 19.3 ms, Check 4.4 / 2.7 ms. The Baseline fallback never ran.
+
+These are single-client results. On the same hash the Verifier's hard pinned stage-3 burst
+(50 in flight) and full-volume test pass with no request over 1 s; their numbers are in the
+room log, not here.
+
 ## Open
 
-- DEFECT 7: `known` and current reads have tails over 1 s with 50 requests in flight.
-  The Implementer owns it. Rerun this e2e on the final hash.
 - Baseline hits the node limit on some world_4 days (12 of 90 on seed 102 interrupted). It
   stays legal (0 invalid), but on those days it may close less than the uncut starting policy
   would.
