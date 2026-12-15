@@ -20,6 +20,27 @@ work bounds.
 To verify that the Go package builds from the files copied by the Dockerfile, run
 `./check-build-context.sh` from this directory.
 
-The service accepts stage-3 export documents through `POST /_test/import`. Stage-4
-amendments, withdrawals, scans, acceptances, and idempotency responses are included in its
-durable state and export.
+## Stage 4 API additions
+
+- Feed: `POST /advisories/{id}/amendments`, `POST /advisories/{id}/withdrawal`, and
+  `POST /advisories/{id}/exploited`. Exploit flags may include `since`.
+- Scanner: `POST /deployments/{id}/scans` accepts scans up to 14 days behind the highest
+  accepted day.
+- Operations: `POST /deployments/{id}/changes` updates criticality and/or maintenance
+  windows; `POST /acceptances` records accepted risk.
+- Reads: `GET /exposures` and `GET /summary` accept `as_of`, and accept `known` together
+  with `as_of` to read the service's earlier view. Deployment reads accept `as_of`.
+- Test import/export: `POST /_test/import` accepts stage-3 and stage-4 documents;
+  `GET /_test/export` includes the ordered stage-4 history.
+
+Stage-4 amendments, withdrawals, exploit flags, scans, deployment changes, acceptances,
+plans, and idempotency responses are stored durably and included in the stage-4 export.
+
+For local checks, run:
+
+```sh
+CGO_ENABLED=0 GOPROXY=off go build -mod=readonly ./...
+go test -count=1 . ./policy/ ./version/
+go vet ./...
+./check-build-context.sh
+```
