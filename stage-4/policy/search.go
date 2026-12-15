@@ -1,18 +1,17 @@
 package policy
 
-import (
-	"sort"
-	"time"
-)
+import "sort"
 
-// Search limits. A plan's set searches share PlanNodes nodes and PlanTime of wall-clock
-// time; one search may visit at most SearchNodes. A search cut by a limit is "undecided"
-// (s.undecided), never "no set exists". The node limits make the result deterministic;
-// PlanTime is a safety net sized so that it does not bind at the stated data volume.
+// Search limits. A plan's set searches share PlanNodes nodes; one search may visit at most
+// SearchNodes. A search cut by a limit is "undecided" (s.undecided), never "no set exists".
+// Compiling a deployment and setting a search up are charged to PlanNodes too (one node per
+// candidate value or package), so the limit bounds a plan's whole search work. Only node
+// counts cut a search, never wall-clock time, so Plan, Baseline and Check give the
+// same answer for the same Input however loaded the machine is (stage 4: a 150 ms
+// wall-clock guard made results depend on load).
 const (
 	SearchNodes = 5000
-	PlanNodes   = 150000
-	PlanTime    = 150 * time.Millisecond
+	PlanNodes   = 80000
 )
 
 // lreq is a requirement inside one deployment: q is the local index of the required
@@ -74,6 +73,9 @@ func (s *pstate) compile(id string) *dcomp {
 		}
 	}
 	c.filter()
+	for i := range c.vers { // compiling is search work too: charge it to the plan's nodes
+		s.nodes += len(c.vers[i])
+	}
 	if s.comp == nil {
 		s.comp = map[string]*dcomp{}
 	}
@@ -209,8 +211,7 @@ func (x *searcher) stop() bool {
 	}
 	x.nodes++
 	x.s.nodes++
-	if x.nodes > SearchNodes || x.s.nodes > PlanNodes ||
-		(x.s.nodes&255 == 0 && time.Since(x.s.start) > PlanTime) {
+	if x.nodes > SearchNodes || x.s.nodes > PlanNodes {
 		x.cut = true
 		x.s.undecided = true
 		return true
@@ -319,11 +320,12 @@ func (s *pstate) findSet(id string, pkg Pkg, closers []Version, minimal bool) (m
 	if _, ok := d.Packages[pkg]; !ok {
 		return nil, false
 	}
-	if s.nodes >= PlanNodes || time.Since(s.start) > PlanTime {
+	if s.nodes >= PlanNodes {
 		s.undecided = true
 		return nil, false
 	}
 	c := s.compile(id)
+	s.nodes += len(c.pk) // and so is setting a search up
 	root := c.pos[pkg]
 	var roots []int
 	for _, v := range closers {

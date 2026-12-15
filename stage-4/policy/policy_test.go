@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"math/rand"
+	"sort"
 	"testing"
 )
 
@@ -41,6 +42,15 @@ func exposures(in *Input) {
 			}
 		}
 	}
+	// In (deployment, advisory) order, not map order: accept draws from a seeded source
+	// over this list, so its order must not vary between runs.
+	sort.Slice(in.Exposures, func(i, j int) bool {
+		x, y := in.Exposures[i], in.Exposures[j]
+		if x.DeploymentID != y.DeploymentID {
+			return x.DeploymentID < y.DeploymentID
+		}
+		return x.AdvisoryID < y.AdvisoryID
+	})
 }
 
 // accept marks about a third of in.Exposures accepted (stage 4), some covering in.Day and

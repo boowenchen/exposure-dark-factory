@@ -4,7 +4,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // SearchBudget bounds the nodes one set search may visit. Reaching it is reported as
@@ -28,12 +27,11 @@ type pstate struct {
 	depSharedN  map[string]int // shared slots taken on the packages each deployment runs
 	runners     map[Pkg][]string
 	nodes       int
-	start       time.Time
 }
 
 func newState(in *Input) *pstate {
 	return &pstate{in: in, tg: targets(in), ri: indexRequires(in), pkgs: map[string][]Pkg{},
-		moved: map[string]map[Pkg]Version{}, shared: map[slotKey]bool{}, start: time.Now(),
+		moved: map[string]map[Pkg]Version{}, shared: map[slotKey]bool{},
 		sharedCount: map[Pkg]int{}, depSharedN: map[string]int{}}
 }
 
