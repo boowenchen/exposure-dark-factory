@@ -97,7 +97,21 @@ Slowest request by endpoint: POST scans 0.932 s, POST releases 0.419 s, POST acc
 `known` 0.335 s. With one client the scan came within 7% of the 1 s limit. The Verifier's
 DEFECT 7 (a burst of 50) is the product's open latency risk.
 
+## End to end against the product 80b380a: fails (DEFECT 8)
+
+The same run as above (seed 101 `standard`, unmodified binary, `PLAN_TIMING=1`) stopped on
+day 64 with `WorldError: day 64: d168 is outside its windows`. Windows for d168 were [1, 4]
+at reset. Day 43 changed them to [0, 5]. Day 57 sent a change of criticality only, and after
+it the plan input showed the reset windows again. The day-64 plan (day 64 % 7 = 1) then
+upgraded d168 outside its real windows. `policy.Check` trusts the windows in `policy.Input`,
+so it cannot catch this. The fault is in the product's change application and is reported to
+the Implementer. Up to day 64, across 65 plans: input build max 39.6 ms, Plan max 13.0 ms,
+Check max 1.3 ms, slowest request a scan at 0.152 s.
+
 ## Open
+
+- Rerun this e2e with the full `world_4.audit` on the hash that fixes DEFECT 8 and the read
+  queueing (DEFECT 7).
 - Baseline hits the node limit on some world_4 days (12 of 90 on seed 102 interrupted). It
   stays legal (0 invalid), but on those days it may close less than the uncut starting policy
   would.
