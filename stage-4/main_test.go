@@ -1053,7 +1053,7 @@ func TestOptimizedExposureViewsMatchUnindexedReplayRandomHistories(t *testing.T)
 			if !sameMemoRows(memo.rows, wantMemo) {
 				t.Fatalf("seed=%d as_of=%d memoized rows differ from unindexed replay\ngot=%+v\nwant=%+v", seed, day, memo.rows, wantMemo)
 			}
-			if got, want := memo.summary, referenceAsOfSummary(a, wantMemo, day); got != want {
+			if got, want := a.summaryForRowsAtBefore(memo.rows, day, ^uint64(0)), referenceAsOfSummary(a, wantMemo, day); got != want {
 				t.Fatalf("seed=%d as_of=%d memoized summary = %+v, want %+v", seed, day, got, want)
 			}
 			builds := a.asOfMemoBuilds.Load()
@@ -1231,6 +1231,9 @@ func TestAsOfMemoInvalidationAgainstWritesAtDayBoundaries(t *testing.T) {
 	// entries on both sides of each later write's effective day.
 	post("/tokens", "advance-day", `{"role":"scanner","token":"scanner2","day":20}`, ops)
 	scanner = http.Header{"Authorization": []string{"Bearer scanner2"}}
+	// Exercise the same newest-first warmer used by the service, then verify that
+	// every warmed day matches the unindexed replay oracle.
+	a.prewarmAsOfDays()
 
 	const day = 20
 	boundaryDays := []int{5, 6, 7, 15, 16, 17, 19, 20, 21}
@@ -1242,8 +1245,8 @@ func TestAsOfMemoInvalidationAgainstWritesAtDayBoundaries(t *testing.T) {
 			if !sameMemoRows(got.rows, wantRows) {
 				t.Fatalf("as_of=%d memo rows differ after write\ngot=%+v\nwant=%+v", viewDay, got.rows, wantRows)
 			}
-			if want := referenceAsOfSummary(a, wantRows, viewDay); got.summary != want {
-				t.Fatalf("as_of=%d memo summary = %+v after write, want %+v", viewDay, got.summary, want)
+			if want := referenceAsOfSummary(a, wantRows, viewDay); a.summaryForRowsAtBefore(got.rows, viewDay, ^uint64(0)) != want {
+				t.Fatalf("as_of=%d memo summary = %+v after write, want %+v", viewDay, a.summaryForRowsAtBefore(got.rows, viewDay, ^uint64(0)), want)
 			}
 		}
 	}
@@ -1285,6 +1288,9 @@ func TestAsOfMemoInvalidationAgainstWritesAtDayBoundaries(t *testing.T) {
 			}
 		}
 		store.mu.Unlock()
+		// Refill the warmed prefix after invalidation. In particular, the late
+		// scan below changes day 6 through 19 and must rebuild those rows correctly.
+		a.prewarmAsOfDays()
 		checkMemo()
 	}
 	// Day 21 is now accepted and the API can read all d-1, d, and d+1 cases.

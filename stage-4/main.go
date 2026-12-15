@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"math/bits"
 	"net/http"
 	"os"
+	"os/signal"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -21,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -169,52 +172,60 @@ type freezeRecord struct {
 	Day          int    `json:"day"`
 }
 type app struct {
-	mu                    sync.RWMutex
-	s                     storedState
-	file                  string
-	wal                   *os.File
-	seq                   uint64
-	writes                chan *writeJob
-	stop                  chan struct{}
-	stopped               chan struct{}
-	exposureHistoryByPair map[exposurePairKey][]exposure
-	exposurePairIDs       map[exposurePairKey]uint32
-	exposurePairsByID     []exposurePairKey
-	exposurePairBitsByDay [][]uint64
-	exposurePairIndexDay  int
-	scansByDeployment     map[string][]int
-	scansByPackage        map[deploymentPackageKey][]int
-	deploymentsByPkg      map[string]map[string]struct{}
-	advisoriesByPkg       map[string][]string
-	acceptancesByPair     map[exposurePairKey][]acceptanceRecord
-	summaryMu             sync.Mutex
-	summaryCache          []summaryPoint
-	summaryCacheReady     bool
-	readSnapshotMu        sync.Mutex
-	readSnapshot          *app
-	readSnapshotSeq       uint64
-	readSnapshotFull      bool
-	readSlots             chan struct{}
-	knownWorldMu          sync.Mutex
-	knownWorldStore       *knownWorldStore
-	knownEpoch            uint64
-	knownWorldBuilds      atomic.Uint64
-	viewMu                sync.Mutex
-	viewCache             map[string]cachedView
-	viewCacheOrder        []string
-	viewCacheBytes        int
-	viewFlights           map[string]*viewFlight
-	asOfMemoMu            sync.Mutex
-	asOfMemoStore         *asOfMemoStore
-	asOfMemoBuilds        atomic.Uint64
+	mu                     sync.RWMutex
+	s                      storedState
+	file                   string
+	wal                    *os.File
+	seq                    uint64
+	writes                 chan *writeJob
+	stop                   chan struct{}
+	stopped                chan struct{}
+	exposureHistoryByPair  map[exposurePairKey][]exposure
+	exposurePairIDs        map[exposurePairKey]uint32
+	exposurePairsByID      []exposurePairKey
+	exposurePairBitsByDay  [][]uint64
+	exposurePairIndexDay   int
+	scansByDeployment      map[string][]int
+	scansByPackage         map[deploymentPackageKey][]int
+	deploymentsByPkg       map[string]map[string]struct{}
+	advisoriesByPkg        map[string][]string
+	acceptancesByPair      map[exposurePairKey][]acceptanceRecord
+	summaryMu              sync.Mutex
+	summaryCache           []summaryPoint
+	summaryCacheReady      bool
+	readSnapshotMu         sync.Mutex
+	readSnapshot           *app
+	readSnapshotSeq        uint64
+	readSnapshotFull       bool
+	readSlots              chan struct{}
+	knownWorldMu           sync.Mutex
+	knownWorldStore        *knownWorldStore
+	knownEpoch             uint64
+	knownWorldBuilds       atomic.Uint64
+	viewMu                 sync.Mutex
+	viewCache              map[string]cachedView
+	viewCacheOrder         []string
+	viewCacheBytes         int
+	viewFlights            map[string]*viewFlight
+	asOfMemoMu             sync.Mutex
+	asOfMemoStore          *asOfMemoStore
+	asOfMemoBuilds         atomic.Uint64
+	asOfMemoHits           atomic.Uint64
+	asOfMemoJoins          atomic.Uint64
+	asOfMemoEvictions      atomic.Uint64
+	asOfMemoBuildNanos     atomic.Uint64
+	asOfMemoActiveRequests atomic.Int64
+	asOfPrewarmMu          sync.Mutex
+	asOfPrewarmEnabled     bool
+	asOfPrewarmPending     bool
+	asOfPrewarmStarted     bool
 }
 
 const maxAsOfMemoBytes = 128 << 20
 
 type asOfMemoEntry struct {
-	rows    []exposure
-	summary summaryTotals
-	bytes   int
+	rows  []exposure
+	bytes int
 }
 
 type asOfMemoItem struct {
@@ -232,6 +243,7 @@ type asOfMemoStore struct {
 	entries map[int]*list.Element
 	order   *list.List
 	flights map[int]*asOfMemoFlight
+	days    map[int]struct{}
 	bytes   int
 }
 
@@ -503,23 +515,31 @@ func (a *app) sharedAsOfMemoStore() *asOfMemoStore {
 			entries: make(map[int]*list.Element),
 			order:   list.New(),
 			flights: make(map[int]*asOfMemoFlight),
+			days:    make(map[int]struct{}),
 		}
 	}
 	return a.asOfMemoStore
 }
 
-// memoizedAsOf returns immutable, sorted rows and the summary totals built from
-// the same historical view. Writes invalidate only days they can affect.
+// memoizedAsOf returns immutable, sorted interval rows for one historical day.
+// Derived fields and filters are applied at read time; writes invalidate only
+// days they can affect.
 func (a *app) memoizedAsOf(day int) *asOfMemoEntry {
+	return a.memoizedAsOfWithEviction(day, true)
+}
+
+func (a *app) memoizedAsOfWithEviction(day int, allowEviction bool) *asOfMemoEntry {
 	store := a.sharedAsOfMemoStore()
 	store.mu.Lock()
 	if element := store.entries[day]; element != nil {
 		store.order.MoveToFront(element)
 		entry := element.Value.(asOfMemoItem).entry
+		a.asOfMemoHits.Add(1)
 		store.mu.Unlock()
 		return entry
 	}
 	if flight := store.flights[day]; flight != nil {
+		a.asOfMemoJoins.Add(1)
 		store.mu.Unlock()
 		<-flight.done
 		return flight.entry
@@ -528,16 +548,24 @@ func (a *app) memoizedAsOf(day int) *asOfMemoEntry {
 	store.flights[day] = flight
 	store.mu.Unlock()
 
+	started := time.Now()
 	entry := a.buildAsOfMemo(day)
+	duration := time.Since(started)
+	a.asOfMemoBuildNanos.Add(uint64(duration))
+	if os.Getenv("WRITE_TIMING") == "1" {
+		log.Printf("as_of memo build day=%d rows=%d duration=%s bytes=%d", day, len(entry.rows), duration, entry.bytes)
+	}
 	store.mu.Lock()
 	flight.entry = entry
-	if entry.bytes <= maxAsOfMemoBytes {
+	store.days[day] = struct{}{}
+	if entry.bytes <= maxAsOfMemoBytes && (allowEviction || store.bytes+entry.bytes <= maxAsOfMemoBytes) {
 		for store.bytes+entry.bytes > maxAsOfMemoBytes && store.order.Len() > 0 {
 			oldest := store.order.Back()
 			item := oldest.Value.(asOfMemoItem)
 			store.bytes -= item.entry.bytes
 			delete(store.entries, item.day)
 			store.order.Remove(oldest)
+			a.asOfMemoEvictions.Add(1)
 		}
 		item := store.order.PushFront(asOfMemoItem{day: day, entry: entry})
 		store.entries[day] = item
@@ -556,6 +584,143 @@ func (a *app) asOfMemoCached(day int) bool {
 	return store.entries[day] != nil
 }
 
+func (a *app) readSlotChannel() chan struct{} {
+	a.readSnapshotMu.Lock()
+	defer a.readSnapshotMu.Unlock()
+	if a.readSlots == nil {
+		limit := runtime.GOMAXPROCS(0)
+		if limit < 1 {
+			limit = 1
+		}
+		if limit > 8 {
+			limit = 8
+		}
+		a.readSlots = make(chan struct{}, limit)
+	}
+	return a.readSlots
+}
+
+func (a *app) scheduleAsOfPrewarm() {
+	a.asOfPrewarmMu.Lock()
+	if !a.asOfPrewarmEnabled {
+		a.asOfPrewarmMu.Unlock()
+		return
+	}
+	a.asOfPrewarmPending = true
+	if a.asOfPrewarmStarted {
+		a.asOfPrewarmMu.Unlock()
+		return
+	}
+	a.asOfPrewarmStarted = true
+	a.asOfPrewarmMu.Unlock()
+	go a.runAsOfPrewarm()
+}
+
+func (a *app) runAsOfPrewarm() {
+	for {
+		a.asOfPrewarmMu.Lock()
+		a.asOfPrewarmPending = false
+		a.asOfPrewarmMu.Unlock()
+		a.prewarmAsOfDays()
+		a.asOfPrewarmMu.Lock()
+		if a.asOfPrewarmPending {
+			a.asOfPrewarmMu.Unlock()
+			continue
+		}
+		a.asOfPrewarmStarted = false
+		a.asOfPrewarmMu.Unlock()
+		return
+	}
+}
+
+const asOfPrewarmHeapLimit = 1 << 30
+
+func (a *app) prewarmAsOfDays() {
+	for {
+		if a.asOfMemoActiveRequests.Load() != 0 {
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		var memory runtime.MemStats
+		runtime.ReadMemStats(&memory)
+		if memory.HeapAlloc >= asOfPrewarmHeapLimit {
+			return
+		}
+		store := a.sharedAsOfMemoStore()
+		store.mu.Lock()
+		cacheBytes := store.bytes
+		store.mu.Unlock()
+		if cacheBytes >= maxAsOfMemoBytes*7/8 {
+			return
+		}
+		a.mu.RLock()
+		highest, floor := a.s.Highest, a.s.AsOfFloor
+		a.mu.RUnlock()
+		if highest-1 < floor {
+			return
+		}
+		restart := false
+		for day := highest - 1; day >= floor; day-- {
+			if a.asOfMemoActiveRequests.Load() != 0 {
+				restart = true
+				break
+			}
+			if a.asOfMemoCached(day) {
+				continue
+			}
+			slots := a.readSlotChannel()
+			select {
+			case slots <- struct{}{}:
+			default:
+				restart = true
+			}
+			if restart {
+				break
+			}
+			if a.asOfMemoActiveRequests.Load() != 0 {
+				<-slots
+				restart = true
+				break
+			}
+			a.mu.RLock()
+			if a.asOfMemoActiveRequests.Load() == 0 && day < a.s.Highest && day >= a.s.AsOfFloor && !a.asOfMemoCached(day) {
+				a.memoizedAsOfWithEviction(day, false)
+			}
+			a.mu.RUnlock()
+			<-slots
+			store.mu.Lock()
+			cacheBytes = store.bytes
+			store.mu.Unlock()
+			if cacheBytes >= maxAsOfMemoBytes*7/8 {
+				return
+			}
+			if a.asOfMemoActiveRequests.Load() != 0 {
+				restart = true
+				break
+			}
+		}
+		if !restart {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func (a *app) logAsOfMemoStats() {
+	store := a.sharedAsOfMemoStore()
+	store.mu.Lock()
+	bytesUsed, entries, distinctDays := store.bytes, len(store.entries), len(store.days)
+	store.mu.Unlock()
+	var memory runtime.MemStats
+	runtime.ReadMemStats(&memory)
+	builds := a.asOfMemoBuilds.Load()
+	var avgBuild time.Duration
+	if builds > 0 {
+		avgBuild = time.Duration(a.asOfMemoBuildNanos.Load() / builds)
+	}
+	log.Printf("as_of memo stats builds=%d joins=%d hits=%d evictions=%d bytes=%d entries=%d distinct_days_built=%d avg_build=%s heap=%d", builds, a.asOfMemoJoins.Load(), a.asOfMemoHits.Load(), a.asOfMemoEvictions.Load(), bytesUsed, entries, distinctDays, avgBuild, memory.HeapAlloc)
+}
+
 func (a *app) buildAsOfMemo(day int) *asOfMemoEntry {
 	a.asOfMemoBuilds.Add(1)
 	rows := a.exposureIntervalsAt(day)
@@ -565,45 +730,9 @@ func (a *app) buildAsOfMemo(day int) *asOfMemoEntry {
 		}
 		return rows[i].AdvisoryID < rows[j].AdvisoryID
 	})
-	views := a.deploymentViewsAtBefore(day, ^uint64(0))
-	advisories := make(map[string]*advisory)
-	totals := summaryTotals{Open: len(rows)}
-	for i := range rows {
-		e := &rows[i]
-		adv, ok := advisories[e.AdvisoryID]
-		if !ok {
-			adv = a.advisoryAtBefore(e.AdvisoryID, day, ^uint64(0))
-			advisories[e.AdvisoryID] = adv
-		}
-		if adv == nil {
-			continue
-		}
-		fixBy := e.OpenedDay + severityDelay(adv.Severity)
-		accepted := a.acceptedUntilBefore(e.DeploymentID, e.AdvisoryID, day, ^uint64(0))
-		exploited := adv.Exploited != nil && *adv.Exploited <= day
-		if day > fixBy && accepted == nil {
-			totals.Overdue++
-		}
-		if exploited {
-			totals.Exploited++
-		}
-		if dep := views[e.DeploymentID]; dep != nil {
-			weight := dep.Criticality * adv.Severity
-			if accepted != nil {
-				weight = 0
-			}
-			if exploited {
-				weight *= 10
-			}
-			if day > fixBy && accepted == nil {
-				weight *= 5
-			}
-			totals.Risk += weight
-		}
-	}
 	// Include conservative per-row allowance for the exposure struct, slice
 	// storage, and the map/list bookkeeping owned by the bounded LRU.
-	entry := &asOfMemoEntry{rows: rows, summary: totals, bytes: 256 + len(rows)*256}
+	entry := &asOfMemoEntry{rows: rows, bytes: 256 + len(rows)*256}
 	for _, row := range rows {
 		entry.bytes += len(row.DeploymentID) + len(row.AdvisoryID) + len(row.Ecosystem) + len(row.Package) + len(row.Version)
 	}
@@ -710,7 +839,38 @@ func main() {
 		log.Fatalf("load state: %v", err)
 	}
 	log.Printf("exposure listening on :%s (DATA_DIR=%s)", port, dir)
-	log.Fatal(http.ListenAndServe(":"+port, a))
+	a.asOfPrewarmEnabled = true
+	a.scheduleAsOfPrewarm()
+	server := &http.Server{Addr: ":" + port, Handler: a}
+	errors := make(chan error, 1)
+	go func() { errors <- server.ListenAndServe() }()
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGUSR1, syscall.SIGTERM, os.Interrupt)
+	defer signal.Stop(signals)
+	for {
+		select {
+		case sig := <-signals:
+			a.logAsOfMemoStats()
+			if sig == syscall.SIGUSR1 {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := server.Shutdown(ctx); err != nil {
+				log.Printf("server shutdown: %v", err)
+			}
+			cancel()
+			if err := a.close(); err != nil {
+				log.Printf("close state: %v", err)
+			}
+			return
+		case err := <-errors:
+			a.logAsOfMemoStats()
+			if err != nil && err != http.ErrServerClosed {
+				log.Fatal(err)
+			}
+			return
+		}
+	}
 }
 func (s storedState) withDefaults() storedState {
 	d := emptyState()
@@ -779,6 +939,8 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		serveDashboard(w)
 		return
 	}
+	a.asOfMemoActiveRequests.Add(1)
+	defer a.asOfMemoActiveRequests.Add(-1)
 	if r.Method == http.MethodGet {
 		a.serveSnapshotGET(w, r)
 		return
@@ -866,19 +1028,7 @@ func (a *app) serveSnapshotGET(w http.ResponseWriter, r *http.Request) {
 		}
 		if needsSlot {
 			a.mu.RUnlock()
-			a.readSnapshotMu.Lock()
-			if a.readSlots == nil {
-				limit := runtime.GOMAXPROCS(0)
-				if limit < 1 {
-					limit = 1
-				}
-				if limit > 8 {
-					limit = 8
-				}
-				a.readSlots = make(chan struct{}, limit)
-			}
-			slots := a.readSlots
-			a.readSnapshotMu.Unlock()
+			slots := a.readSlotChannel()
 			select {
 			case slots <- struct{}{}:
 				heldSlot = true
@@ -899,10 +1049,7 @@ func (a *app) serveSnapshotGET(w http.ResponseWriter, r *http.Request) {
 		a.route(response, r)
 		a.mu.RUnlock()
 		if heldSlot {
-			a.readSnapshotMu.Lock()
-			slots := a.readSlots
-			a.readSnapshotMu.Unlock()
-			<-slots
+			<-a.readSlotChannel()
 		}
 		a.finishViewFlight(key, flight, response)
 		writeCapture(w, response)
@@ -1349,6 +1496,7 @@ func (a *app) route(w http.ResponseWriter, r *http.Request) {
 		if response, ok := w.(*capture); ok && response.status >= 200 && response.status < 300 {
 			if day, changesExposureView := minAsOfDayForWrite(typ, body); changesExposureView {
 				a.invalidateAsOfMemoFrom(day)
+				a.scheduleAsOfPrewarm()
 			}
 		}
 	}
@@ -1790,6 +1938,7 @@ func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 	a.rebuildHistoryIndexes()
 	a.invalidateSummaryCache()
 	a.clearAsOfMemo()
+	a.scheduleAsOfPrewarm()
 	w.WriteHeader(204)
 }
 func (a *app) importState(w http.ResponseWriter, r *http.Request) {
@@ -1830,6 +1979,7 @@ func (a *app) importState(w http.ResponseWriter, r *http.Request) {
 	a.rebuildHistoryIndexes()
 	a.invalidateSummaryCache()
 	a.clearAsOfMemo()
+	a.scheduleAsOfPrewarm()
 	w.WriteHeader(204)
 }
 
@@ -3667,38 +3817,48 @@ func (a *app) summary(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"day": day, "open_exposures": totals.Open, "overdue": totals.Overdue, "exploited_open": totals.Exploited, "risk": totals.Risk})
 		return
 	}
-	if cutoff == ^uint64(0) {
-		totals := a.memoizedAsOf(day).summary
-		writeJSON(w, 200, map[string]any{"day": day, "open_exposures": totals.Open, "overdue": totals.Overdue, "exploited_open": totals.Exploited, "risk": totals.Risk})
-		return
-	}
-	overdue, exploited, risk := 0, 0, 0
 	rows := a.exposuresAtBefore(day, cutoff)
+	totals := a.summaryForRowsAtBefore(rows, day, cutoff)
+	writeJSON(w, 200, map[string]any{"day": day, "open_exposures": totals.Open, "overdue": totals.Overdue, "exploited_open": totals.Exploited, "risk": totals.Risk})
+}
+
+func (a *app) summaryForRowsAtBefore(rows []exposure, day int, cutoff uint64) summaryTotals {
+	totals := summaryTotals{Open: len(rows)}
 	views := a.deploymentViewsAtBefore(day, cutoff)
+	advisories := make(map[string]*advisory)
 	for _, e := range rows {
-		adv := a.advisoryAtBefore(e.AdvisoryID, day, cutoff)
+		adv, ok := advisories[e.AdvisoryID]
+		if !ok {
+			adv = a.advisoryAtBefore(e.AdvisoryID, day, cutoff)
+			advisories[e.AdvisoryID] = adv
+		}
+		if adv == nil {
+			continue
+		}
 		d := views[e.DeploymentID]
 		fixBy := e.OpenedDay + severityDelay(adv.Severity)
 		accepted := a.acceptedUntilBefore(e.DeploymentID, e.AdvisoryID, day, cutoff)
 		if day > fixBy && accepted == nil {
-			overdue++
+			totals.Overdue++
 		}
 		if adv.Exploited != nil && *adv.Exploited <= day {
-			exploited++
+			totals.Exploited++
 		}
-		weight := d.Criticality * adv.Severity
-		if accepted != nil {
-			weight = 0
+		if d != nil {
+			weight := d.Criticality * adv.Severity
+			if accepted != nil {
+				weight = 0
+			}
+			if adv.Exploited != nil && *adv.Exploited <= day {
+				weight *= 10
+			}
+			if day > fixBy && accepted == nil {
+				weight *= 5
+			}
+			totals.Risk += weight
 		}
-		if adv.Exploited != nil && *adv.Exploited <= day {
-			weight *= 10
-		}
-		if day > fixBy && accepted == nil {
-			weight *= 5
-		}
-		risk += weight
 	}
-	writeJSON(w, 200, map[string]any{"day": day, "open_exposures": len(rows), "overdue": overdue, "exploited_open": exploited, "risk": risk})
+	return totals
 }
 
 type tokenBody struct {
