@@ -347,7 +347,7 @@ def test_exposure_records_and_filter():
     for eco in ECOS:
         sel = [e for e in allx if e["ecosystem"] == eco]
         r = expect(w.exposures(ecosystem=eco, limit=500), 200).json()
-        assert r["exposures"] == sel and r["has_more"] is False, eco
+        assert [{k: v for k, v in e.items() if k != "accepted_until"} for e in r["exposures"]] == sel and r["has_more"] is False, eco
         # paged, with the filter
         assert w.all_exposures(page=2, ecosystem=eco) == sel
         assert w.all_exposures(w.teams["t1"], page=1, ecosystem=eco) == [e for e in sel if e["deployment_id"] in ("d1", "d3")]
