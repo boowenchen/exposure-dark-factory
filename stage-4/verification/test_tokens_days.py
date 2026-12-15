@@ -111,7 +111,7 @@ def test_stale_applies_to_every_state_changer(w):
     for r in (w.release("libz", "9.0.0", day=19),
               w.advise("A2", day=19),
               w.flag("A1", day=19),
-              w.scan("d1", [], day=19),
+              w.scan("d1", [], day=5),            # stage 4: late only within 14 of 20
               w.change("d1", day=19, criticality=2),
               w.plan(day=19, slots=1),
               team_tok(w, "t1", "zz-9", day=19)):

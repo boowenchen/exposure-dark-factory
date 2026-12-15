@@ -197,9 +197,9 @@ def test_scan_wrong_ecosystem_text_is_422_before_unknown_release(w):
                          {"ecosystem": "wren", "package": "q", "version": "9.9.9"},
                          {"ecosystem": "wren", "package": "r", "version": "1.0"}]), 422, "validation_failed")
     # invalid beats stale_time
-    expect(w.scan("d1", {("wren", "p"): "1.0.0"}, day=5), 200)
+    expect(w.scan("d1", {("wren", "p"): "1.0.0"}, day=20), 200)
     expect(w.scan("d1", {("wren", "p"): "bogus"}, day=1), 422, "validation_failed")
-    expect(w.scan("d1", {("wren", "p"): "1.0.0"}, day=1), 409, "stale_time")
+    expect(w.scan("d1", {("wren", "p"): "1.0.0"}, day=1), 409, "stale_time")      # stage 4: more than 14 below
 
 
 # ------------------------------------------------------------------ advisories
@@ -212,7 +212,7 @@ def test_advisory_record_and_get(w):
         adv = r.json()["advisory"]
         assert adv["ecosystem"] == (eco or "plain") and adv["ranges"] == rg and adv["package"] == "libz"
         assert set(adv) == {"advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood",
-                            "published_day", "exploited_day"}
+                            "published_day", "exploited_day", "amended_day", "withdrawn_day"}
         g = expect(w.ops.get(f"/advisories/{aid}"), 200).json()["advisory"]
         assert g == adv
 
@@ -312,7 +312,7 @@ def test_equal_text_variants_in_ranges_and_scans(w, eco):
 
 # ------------------------------------------------------------------ exposure listing
 EXPO_KEYS = {"deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day", "fix_by",
-             "exploited", "overdue", "via"}
+             "exploited", "overdue", "via", "accepted_until"}
 
 
 def _two_ecosystem_world():

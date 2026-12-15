@@ -133,7 +133,8 @@ class World:
             r = caller.get("/exposures", params=p)
             assert r.status_code == 200, r.text
             j = r.json()
-            out += j["exposures"]
+            out += [{k: v for k, v in e.items() if not (k == "accepted_until" and v is None)}
+                    for e in j["exposures"]]      # stage 4: null accepted_until dropped for old model comparisons
             if not j["has_more"]:
                 return out
             last = j["exposures"][-1]
