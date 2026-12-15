@@ -59,6 +59,7 @@ type snapshotEnvelope struct {
 }
 
 func openApp(dir string) (*app, error) {
+	startupStarted := time.Now()
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
@@ -70,7 +71,11 @@ func openApp(dir string) (*app, error) {
 	if err := a.loadSnapshot(); err != nil {
 		return nil, err
 	}
+	indexStarted := time.Now()
 	a.rebuildHistoryIndexes()
+	if os.Getenv("WRITE_TIMING") == "1" {
+		log.Printf("startup phase=history_index_rebuild duration=%s", time.Since(indexStarted))
+	}
 	walPath := a.file + ".wal"
 	f, err := os.OpenFile(walPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -102,6 +107,9 @@ func openApp(dir string) (*app, error) {
 	if a.compactionNeeded() {
 		a.scheduleCompaction()
 	}
+	if os.Getenv("WRITE_TIMING") == "1" {
+		log.Printf("startup phase=open_app_ready duration=%s", time.Since(startupStarted))
+	}
 	return a, nil
 }
 
@@ -126,7 +134,18 @@ func compactionThresholds() (int64, uint64, error) {
 }
 
 func (a *app) loadSnapshot() error {
+	started := time.Now()
+	var readTime time.Duration
+	var snapshotBytes int
+	defer func() {
+		if os.Getenv("WRITE_TIMING") == "1" {
+			log.Printf("startup phase=snapshot_load read=%s decode_validate=%s bytes=%d", readTime, time.Since(started)-readTime, snapshotBytes)
+		}
+	}()
+	readStarted := time.Now()
 	b, err := os.ReadFile(a.file)
+	readTime = time.Since(readStarted)
+	snapshotBytes = len(b)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -165,7 +184,7 @@ func (a *app) replayWAL() error {
 		return err
 	}
 	var offset int64
-	profile := os.Getenv("REPLAY_TIMING") == "1"
+	profile := os.Getenv("WRITE_TIMING") == "1" || os.Getenv("REPLAY_TIMING") == "1"
 	started := time.Now()
 	var records uint64
 	var decodeTime, executeTime time.Duration
@@ -239,7 +258,7 @@ func (a *app) replayWAL() error {
 		a.invalidateSummaryCache()
 	}
 	if profile {
-		log.Printf("replay timing records=%d decode=%s route=%s total=%s wal_bytes=%d", records, decodeTime, executeTime, time.Since(started), offset)
+		log.Printf("startup phase=wal_tail_replay records=%d bytes=%d decode=%s route=%s duration=%s", records, offset, decodeTime, executeTime, time.Since(started))
 	}
 	return nil
 }

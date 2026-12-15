@@ -12,6 +12,7 @@ import (
 	"log"
 	"math/big"
 	"math/bits"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -842,6 +843,7 @@ func optionalEcosystemValid(fields map[string]json.RawMessage) bool {
 	return version.ValidEcosystem(version.Ecosystem(e))
 }
 func main() {
+	startupStarted := time.Now()
 	debug.SetMemoryLimit(1536 << 20)
 	debug.SetGCPercent(50)
 	port := os.Getenv("PORT")
@@ -863,8 +865,15 @@ func main() {
 	a.asOfPrewarmEnabled = true
 	a.scheduleAsOfPrewarm()
 	server := &http.Server{Addr: ":" + port, Handler: a}
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+	if os.Getenv("WRITE_TIMING") == "1" {
+		log.Printf("startup phase=health_ready duration=%s", time.Since(startupStarted))
+	}
 	errors := make(chan error, 1)
-	go func() { errors <- server.ListenAndServe() }()
+	go func() { errors <- server.Serve(listener) }()
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGUSR1, syscall.SIGTERM, os.Interrupt)
 	defer signal.Stop(signals)

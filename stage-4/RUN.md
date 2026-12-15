@@ -18,7 +18,10 @@ Runtime environment variables:
 - `DATA_DIR` selects the durable state directory (default `/data`).
 - `PLAN_TIMING=1` enables per-request plan input, policy `Plan`, `Check`, and `Baseline`
   timing logs for profiling. Leave it unset for normal operation.
-- `REPLAY_TIMING=1` logs aggregate WAL record decode and request replay time during startup.
+- `WRITE_TIMING=1` logs startup snapshot read/decode, history index rebuild, WAL replay
+  record/byte counts and durations, and time until the health listener is ready. It also
+  enables request and compaction timing diagnostics; leave it unset for normal operation.
+- `REPLAY_TIMING=1` enables the WAL replay phase log independently of `WRITE_TIMING`.
 - `WAL_COMPACT_BYTES` sets the WAL size threshold for background snapshot compaction
   (default 8,388,608 bytes / 8 MiB).
 - `WAL_COMPACT_OPS` sets the number of records since the last snapshot that triggers
