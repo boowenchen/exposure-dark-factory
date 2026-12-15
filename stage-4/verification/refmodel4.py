@@ -116,10 +116,11 @@ class Model:
         self._acc({"kind": "scan", "day": day, "dep": dep, "pkgs": dict(pkgs)})
         return 200, None
 
-    def change(self, dep, day, crit):
+    def change(self, dep, day, crit=None, windows=None):
         if self.stale(day):
             return 409, "stale_time"
-        self._acc({"kind": "change", "day": day, "dep": dep, "crit": crit})
+        self._acc({"kind": "change", "day": day, "dep": dep, "crit": crit,
+                   "windows": sorted(windows) if windows is not None else None})
         return 200, None
 
     def accept(self, dep, aid, until, day):
@@ -145,6 +146,7 @@ class Model:
         run = {d: {} for d in self.deps}                    # dep -> {pkg: ver}
         last_scan = {d: None for d in self.deps}            # dep -> (day, seq, pkgs)
         crit = {d: self.base[d]["criticality"] for d in self.deps}
+        wins = {d: list(self.base[d]["windows"]) for d in self.deps}
         adv = {}                                           # aid -> {"pkg","ranges","sev","on"}
         opened = {}                                        # (dep, aid) -> opened_day
         for e in moments:
@@ -163,7 +165,10 @@ class Model:
             elif k == "withdraw":
                 adv[e["aid"]]["on"] = False
             elif k == "change":
-                crit[e["dep"]] = e["crit"]
+                if e["crit"] is not None:
+                    crit[e["dep"]] = e["crit"]
+                if e["windows"] is not None:
+                    wins[e["dep"]] = e["windows"]
             # recompute which pairs hold after this moment
             holding = set()
             for dep, pk in run.items():
@@ -175,7 +180,7 @@ class Model:
                     del opened[pair]
             for pair in holding:
                 opened.setdefault(pair, e["day"])
-        return {"D": D, "run": run, "last_scan": last_scan, "crit": crit, "adv": adv, "opened": opened,
+        return {"D": D, "run": run, "last_scan": last_scan, "crit": crit, "wins": wins, "adv": adv, "opened": opened,
                 "flags": flags, "accepts": accepts}
 
     def holding_now(self):
@@ -227,6 +232,6 @@ class Model:
         ls = st["last_scan"][dep]
         pk = ls[2] if ls else {}
         return {"deployment_id": dep, "team_id": self.team_of[dep], "criticality": st["crit"][dep],
-                "windows": self.base[dep]["windows"],
+                "windows": st["wins"][dep],
                 "packages": [{"ecosystem": "plain", "package": p, "version": t} for p, t in sorted(pk.items())],
                 "last_scan_day": ls[0] if ls else None}

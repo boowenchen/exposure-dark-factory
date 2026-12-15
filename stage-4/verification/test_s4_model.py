@@ -94,7 +94,7 @@ def run(seed, steps=70, late_share=0.25):
         if rng.random() < 0.55:
             day = max(day, m.highest) + rng.choice((0, 0, 1, 1, 2, 4))
         kind = rng.choices(["scan", "advise", "amend", "withdraw", "flag", "accept", "change", "release", "stale"],
-                           [30, 12, 12, 5, 8, 15, 5, 3, 4])[0]
+                           [30, 12, 12, 5, 8, 15, 9, 3, 4])[0]
         hi = m.highest
         if kind == "scan":
             d = day
@@ -151,9 +151,11 @@ def run(seed, steps=70, late_share=0.25):
             check(r, m.accept(dep, aid, until, day), "accept", s)
         elif kind == "change":
             dep = rng.choice(DEPS)
-            crit = rng.randint(1, 5)
-            r = w.change(dep, day, criticality=crit)
-            check(r, m.change(dep, day, crit), "change", s)
+            crit = rng.randint(1, 5) if rng.random() < 0.6 else None
+            wins = sorted(rng.sample(range(7), rng.randint(1, 4))) if (crit is None or rng.random() < 0.4) else None
+            fields = {**({"criticality": crit} if crit is not None else {}), **({"windows": wins} if wins is not None else {})}
+            r = w.change(dep, day, **fields)
+            check(r, m.change(dep, day, crit, wins), "change", s)
         elif kind == "release":
             pkg, ver = rng.choice(PKGS), f"3.{rng.randint(0, 5)}.0"
             r = w.release(pkg, ver, day)
