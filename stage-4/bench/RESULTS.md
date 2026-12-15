@@ -77,11 +77,27 @@ Without any limit charge (PlanNodes 150k, nothing charged for compiling), Plan t
 499 ms with no cut. The product runs Plan and then Check, and Baseline only when Check
 fails, so the policy share of `POST /plans` stays under about 0.31 s at this volume.
 
-## Open
+## End to end against the product 8777b6a
 
-- e2e over HTTP against the stage-4 product with `world_4.audit`. This waits for the
-  Implementer's volume/kill -9 work to settle, and takes the heavy lock for about 3 min per
-  quarter.
+`bench/e2e.py` played a world_4 quarter over HTTP against an unmodified binary built from
+stage-4 at 8777b6a (`CGO_ENABLED=0 GOPROXY=off go build -mod=readonly`). The service was
+pinned to CPUs 0-1 and the client to CPUs 2-3, with a fresh `DATA_DIR`, through
+`/srv/df/ops/heavy`. `world_4.audit` ran at the end: the world_3 audit (every record, the
+summary, reads of the past) plus every (`known`, `as_of`) view the world kept before later
+requests. Requests were sequential.
+
+| Seed | Profile | Product loss | Sim plan loss | Sim baseline loss | Ratio | Audit | Slowest request | Calls | Wall time |
+|---|---|---|---|---|---|---|---|---|---|
+| 101 | standard | 107,084,988 | 107,084,988 | 220,210,916 | 0.486 | pass | 0.932 s (a scan) | 11,317 | 220 s |
+
+The product's loss equals the bench model's `plan` loss exactly.
+
+Slowest request by endpoint: POST scans 0.932 s, POST releases 0.419 s, POST acceptances
+0.415 s, POST amendments 0.377 s, POST advisories 0.348 s, GET exposures with `as_of` and
+`known` 0.335 s. With one client the scan came within 7% of the 1 s limit. The Verifier's
+DEFECT 7 (a burst of 50) is the product's open latency risk.
+
+## Open
 - Baseline hits the node limit on some world_4 days (12 of 90 on seed 102 interrupted). It
   stays legal (0 invalid), but on those days it may close less than the uncut starting policy
   would.
