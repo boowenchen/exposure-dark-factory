@@ -420,6 +420,59 @@ func TestKnownCutoffExcludesFlagAcceptedAfterBoundary(t *testing.T) {
 	}
 }
 
+func TestKnownWorldReplaysOnlyPairsTouchedByLateScans(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[{"team_id":"t1","token":"team"}],"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":3,"windows":[0,1,2,3,4,5,6]}],"feed_token":"feed","scanner_token":"scan","ops_token":"ops"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+	}
+	post := func(path, key, body, token string, status int) {
+		t.Helper()
+		h := http.Header{"Authorization": []string{"Bearer " + token}, "Idempotency-Key": []string{key}}
+		if got := requestApp(t, a, "POST", path, h, body); got.Code != status {
+			t.Fatalf("POST %s = %d %s; want %d", path, got.Code, got.Body.String(), status)
+		}
+	}
+	for i, item := range []struct{ pkg, version string }{{"libz", "1.0.0"}, {"libz", "1.1.0"}, {"toolx", "1.0.0"}, {"toolx", "1.1.0"}} {
+		post("/releases", fmt.Sprintf("r%d", i), fmt.Sprintf(`{"package":%q,"version":%q,"day":0}`, item.pkg, item.version), "feed", 201)
+	}
+	for i, pkg := range []string{"libz", "toolx"} {
+		body := fmt.Sprintf(`{"advisory_id":"A%d","package":%q,"ranges":[{"introduced":"1.0.0","fixed":"1.1.0"}],"severity":50,"likelihood":10,"day":0}`, i+1, pkg)
+		post("/advisories", fmt.Sprintf("a%d", i), body, "feed", 201)
+	}
+	post("/deployments/d1/scans", "s1", `{"day":1,"packages":[{"package":"libz","version":"1.0.0"},{"package":"toolx","version":"1.0.0"}]}`, "scan", 200)
+	post("/releases", "r4", `{"package":"pad","version":"1.0.0","day":4}`, "feed", 201)
+	// This accepted late scan is outside the known=3 prefix and fixes both packages.
+	post("/deployments/d1/scans", "s2", `{"day":2,"packages":[{"package":"libz","version":"1.1.0"},{"package":"toolx","version":"1.1.0"}]}`, "scan", 200)
+	ops := http.Header{"Authorization": []string{"Bearer ops"}}
+	current := requestApp(t, a, "GET", "/exposures?as_of=3", ops, "")
+	if current.Code != 200 || !strings.Contains(current.Body.String(), `"exposures":[]`) {
+		t.Fatalf("current as_of exposures = %d %s; want none", current.Code, current.Body.String())
+	}
+	known := requestApp(t, a, "GET", "/exposures?as_of=3&known=3", ops, "")
+	if known.Code != 200 {
+		t.Fatalf("known exposures = %d %s", known.Code, known.Body.String())
+	}
+	var response struct {
+		Exposures []map[string]any `json:"exposures"`
+	}
+	if err := json.Unmarshal(known.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Exposures) != 2 {
+		t.Fatalf("known exposures = %s; want both pre-cutoff pairs", known.Body.String())
+	}
+	// The second request reuses the same cutoff world for summary.
+	summary := requestApp(t, a, "GET", "/summary?as_of=3&known=3", ops, "")
+	if summary.Code != 200 || !strings.Contains(summary.Body.String(), `"open_exposures":2`) {
+		t.Fatalf("known summary = %d %s; want two exposures", summary.Code, summary.Body.String())
+	}
+}
+
 func TestPartialDeploymentChangesCarryForwardFieldsAcrossViewsAndPlans(t *testing.T) {
 	a, err := openApp(t.TempDir())
 	if err != nil {
