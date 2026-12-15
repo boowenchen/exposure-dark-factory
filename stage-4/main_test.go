@@ -1053,8 +1053,12 @@ func TestOptimizedExposureViewsMatchUnindexedReplayRandomHistories(t *testing.T)
 			if !sameMemoRows(memo.rows, wantMemo) {
 				t.Fatalf("seed=%d as_of=%d memoized rows differ from unindexed replay\ngot=%+v\nwant=%+v", seed, day, memo.rows, wantMemo)
 			}
-			if got, want := a.summaryForRowsAtBefore(memo.rows, day, ^uint64(0)), referenceAsOfSummary(a, wantMemo, day); got != want {
+			if got, want := a.memoizedAsOfSummary(memo, day, ^uint64(0)), referenceAsOfSummary(a, wantMemo, day); got != want {
 				t.Fatalf("seed=%d as_of=%d memoized summary = %+v, want %+v", seed, day, got, want)
+			}
+			summaryBuilds := a.asOfMemoSummaryBuilds.Load()
+			if again := a.memoizedAsOfSummary(memo, day, ^uint64(0)); again != referenceAsOfSummary(a, wantMemo, day) || a.asOfMemoSummaryBuilds.Load() != summaryBuilds {
+				t.Fatalf("seed=%d as_of=%d warm summary changed or rebuilt", seed, day)
 			}
 			builds := a.asOfMemoBuilds.Load()
 			if again := a.memoizedAsOf(day); again != memo || a.asOfMemoBuilds.Load() != builds {
@@ -1245,8 +1249,8 @@ func TestAsOfMemoInvalidationAgainstWritesAtDayBoundaries(t *testing.T) {
 			if !sameMemoRows(got.rows, wantRows) {
 				t.Fatalf("as_of=%d memo rows differ after write\ngot=%+v\nwant=%+v", viewDay, got.rows, wantRows)
 			}
-			if want := referenceAsOfSummary(a, wantRows, viewDay); a.summaryForRowsAtBefore(got.rows, viewDay, ^uint64(0)) != want {
-				t.Fatalf("as_of=%d memo summary = %+v after write, want %+v", viewDay, a.summaryForRowsAtBefore(got.rows, viewDay, ^uint64(0)), want)
+			if want := referenceAsOfSummary(a, wantRows, viewDay); a.memoizedAsOfSummary(got, viewDay, ^uint64(0)) != want {
+				t.Fatalf("as_of=%d memo summary = %+v after write, want %+v", viewDay, a.memoizedAsOfSummary(got, viewDay, ^uint64(0)), want)
 			}
 		}
 	}
@@ -1293,6 +1297,16 @@ func TestAsOfMemoInvalidationAgainstWritesAtDayBoundaries(t *testing.T) {
 		a.prewarmAsOfDays()
 		checkMemo()
 	}
+	// Imported acceptance histories can preserve a `from` day earlier than the
+	// accepted request's day. Simulate that event explicitly and invalidate from
+	// its earliest affected day so cached summaries are checked against the oracle.
+	legacyAcceptance := acceptanceRecord{DeploymentID: "d1", AdvisoryID: "A1", From: 16, Until: 25, Sequence: a.nextMoment()}
+	a.s.Acceptances = append(a.s.Acceptances, legacyAcceptance)
+	key := exposurePairKey{deployment: "d1", advisory: "A1"}
+	a.acceptancesByPair[key] = append(a.acceptancesByPair[key], legacyAcceptance)
+	a.invalidateAsOfMemoFrom(legacyAcceptance.From)
+	a.prewarmAsOfDays()
+	checkMemo()
 	// Day 21 is now accepted and the API can read all d-1, d, and d+1 cases.
 	post("/tokens", "advance-day-21", `{"role":"feed","token":"feed2","day":21}`, ops)
 	ops = http.Header{"Authorization": []string{"Bearer opstoken"}}

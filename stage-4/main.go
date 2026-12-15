@@ -214,6 +214,8 @@ type app struct {
 	asOfMemoJoins          atomic.Uint64
 	asOfMemoEvictions      atomic.Uint64
 	asOfMemoBuildNanos     atomic.Uint64
+	asOfMemoSummaryBuilds  atomic.Uint64
+	asOfMemoSummaryNanos   atomic.Uint64
 	asOfMemoActiveRequests atomic.Int64
 	asOfPrewarmMu          sync.Mutex
 	asOfPrewarmEnabled     bool
@@ -224,8 +226,11 @@ type app struct {
 const maxAsOfMemoBytes = 128 << 20
 
 type asOfMemoEntry struct {
-	rows  []exposure
-	bytes int
+	rows         []exposure
+	bytes        int
+	summaryMu    sync.Mutex
+	summaryReady bool
+	summary      summaryTotals
 }
 
 type asOfMemoItem struct {
@@ -718,7 +723,7 @@ func (a *app) logAsOfMemoStats() {
 	if builds > 0 {
 		avgBuild = time.Duration(a.asOfMemoBuildNanos.Load() / builds)
 	}
-	log.Printf("as_of memo stats builds=%d joins=%d hits=%d evictions=%d bytes=%d entries=%d distinct_days_built=%d avg_build=%s heap=%d", builds, a.asOfMemoJoins.Load(), a.asOfMemoHits.Load(), a.asOfMemoEvictions.Load(), bytesUsed, entries, distinctDays, avgBuild, memory.HeapAlloc)
+	log.Printf("as_of memo stats builds=%d joins=%d hits=%d evictions=%d summary_builds=%d summary_build_time=%s bytes=%d entries=%d distinct_days_built=%d avg_build=%s heap=%d", builds, a.asOfMemoJoins.Load(), a.asOfMemoHits.Load(), a.asOfMemoEvictions.Load(), a.asOfMemoSummaryBuilds.Load(), time.Duration(a.asOfMemoSummaryNanos.Load()), bytesUsed, entries, distinctDays, avgBuild, memory.HeapAlloc)
 }
 
 func (a *app) buildAsOfMemo(day int) *asOfMemoEntry {
@@ -732,7 +737,8 @@ func (a *app) buildAsOfMemo(day int) *asOfMemoEntry {
 	})
 	// Include conservative per-row allowance for the exposure struct, slice
 	// storage, and the map/list bookkeeping owned by the bounded LRU.
-	entry := &asOfMemoEntry{rows: rows, bytes: 256 + len(rows)*256}
+	// Reserve room for one lazy summary and its synchronization state in the cap.
+	entry := &asOfMemoEntry{rows: rows, bytes: 320 + len(rows)*256}
 	for _, row := range rows {
 		entry.bytes += len(row.DeploymentID) + len(row.AdvisoryID) + len(row.Ecosystem) + len(row.Package) + len(row.Version)
 	}
@@ -3817,9 +3823,28 @@ func (a *app) summary(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"day": day, "open_exposures": totals.Open, "overdue": totals.Overdue, "exploited_open": totals.Exploited, "risk": totals.Risk})
 		return
 	}
-	rows := a.exposuresAtBefore(day, cutoff)
-	totals := a.summaryForRowsAtBefore(rows, day, cutoff)
+	var totals summaryTotals
+	if cutoff == ^uint64(0) && day < a.s.Highest {
+		entry := a.memoizedAsOf(day)
+		totals = a.memoizedAsOfSummary(entry, day, cutoff)
+	} else {
+		rows := a.exposuresAtBefore(day, cutoff)
+		totals = a.summaryForRowsAtBefore(rows, day, cutoff)
+	}
 	writeJSON(w, 200, map[string]any{"day": day, "open_exposures": totals.Open, "overdue": totals.Overdue, "exploited_open": totals.Exploited, "risk": totals.Risk})
+}
+
+func (a *app) memoizedAsOfSummary(entry *asOfMemoEntry, day int, cutoff uint64) summaryTotals {
+	entry.summaryMu.Lock()
+	defer entry.summaryMu.Unlock()
+	if !entry.summaryReady {
+		started := time.Now()
+		entry.summary = a.summaryForRowsAtBefore(entry.rows, day, cutoff)
+		a.asOfMemoSummaryNanos.Add(uint64(time.Since(started)))
+		entry.summaryReady = true
+		a.asOfMemoSummaryBuilds.Add(1)
+	}
+	return entry.summary
 }
 
 func (a *app) summaryForRowsAtBefore(rows []exposure, day int, cutoff uint64) summaryTotals {
