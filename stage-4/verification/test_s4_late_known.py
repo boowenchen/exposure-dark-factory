@@ -180,9 +180,11 @@ def test_last_scan_day_is_highest_scan_day():
     w = libz_world()
     expect(w.scan("d1", {"libz": "1.0.0"}, 9), 200)
     bump(w, 12)
-    for day in (5, 8, 11):
+    for day in (5, 8):
         expect(w.scan("d1", {"libz": "1.0.0"}, day), 200)
         assert w.deployment("d1")["last_scan_day"] == 9
+    expect(w.scan("d1", {"libz": "1.0.0"}, 11), 200)
+    assert w.deployment("d1")["last_scan_day"] == 11
     expect(w.scan("d1", {"libz": "1.0.0"}, 12), 200)
     assert w.deployment("d1")["last_scan_day"] == 12
 
@@ -428,3 +430,13 @@ def test_known_precedence_after_as_of_and_other_params():
     expect(w.ops.get("/exposures", params={"as_of": 99, "known": 5}), 422, "validation_failed")
     # unknown query params are not a known-related issue; 'known' of exactly highest while as_of is within
     expect(w.ops.get("/exposures", params={"as_of": 1, "known": 10, "limit": 500}), 200)
+
+
+def test_advisory_published_after_scan_opens_exposure_on_publication_day():
+    """no rescan needed: rule 2 starts to hold at the advisory's publication"""
+    for pub in (2, 8):
+        w = basic()
+        expect(w.scan("d1", {"libz": "1.0.0"}, 1), 200)
+        expect(w.advise("A1", ranges=R12, sev=50, day=pub), 201)
+        assert [x["opened_day"] for x in expo(w)] == [pub]
+        assert w.summary()["open_exposures"] == 1

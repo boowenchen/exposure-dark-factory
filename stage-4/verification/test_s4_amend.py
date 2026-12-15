@@ -440,7 +440,7 @@ def test_since_range_boundaries_ok(since):
     assert a["exploited_day"] == since
 
 
-@pytest.mark.parametrize("since", [10, 100, -1, "3", 3.5, True, False, None, [3], {"a": 1}, 10 ** 12, "", -(10 ** 9)])
+@pytest.mark.parametrize("since", [10, 100, -1, "3", 3.5, True, False, [3], {"a": 1}, 10 ** 12, "", -(10 ** 9)])
 def test_since_invalid_422(since):
     w = basic()
     expect(w.advise("A1", ranges=R_FIX12, sev=50, day=0), 201)
@@ -517,3 +517,11 @@ def test_flag_auth_unchanged_with_since():
     for c in (w.scanner, w.ops, w.teams["t1"]):
         expect(c.post("/advisories/A1/exploited", {"day": 3, "since": 2}), 403, "forbidden")
     expect(w.feed.post("/advisories/ZZ/exploited", {"day": 3, "since": 2}), 404, "not_found")
+
+
+@pytest.mark.ambiguous
+def test_since_null_is_not_an_integer():
+    """ambiguous: `since: null` is read as 'anything else' -> 422 (a service may treat null as absent)"""
+    w = seeded()
+    r = w.feed.post("/advisories/A1/exploited", {"day": 3, "since": None})
+    assert r.status_code in (200, 422)
