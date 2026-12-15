@@ -440,3 +440,19 @@ def test_advisory_published_after_scan_opens_exposure_on_publication_day():
         expect(w.advise("A1", ranges=R12, sev=50, day=pub), 201)
         assert [x["opened_day"] for x in expo(w)] == [pub]
         assert w.summary()["open_exposures"] == 1
+
+
+def test_known_excludes_flags_accepted_after_the_first_later_day():
+    """a flag accepted after a request with day > known is not part of the known view, whatever its `since`"""
+    w = basic()
+    expect(w.advise("A1", ranges=R12, sev=50, day=0), 201)
+    expect(w.scan("d1", {"libz": "1.0.0"}, 1), 200)
+    bump(w, 5)
+    expect(flag_since(w, "A1", 6, 4), 200)                       # accepted after the first request with day > 5? no: day 6
+    for a, k in ((4, 4), (4, 5), (5, 5), (3, 5)):
+        assert [x["exploited"] for x in expo(w, as_of=a, known=k)] == [False], (a, k)
+        assert summ(w, as_of=a, known=k)["risk"] == 150 and summ(w, as_of=a, known=k)["exploited_open"] == 0, (a, k)
+    for a, k in ((4, 6), (5, 6), (4, 5 + 1)):
+        assert [x["exploited"] for x in expo(w, as_of=a, known=k)] == [True], (a, k)
+    assert [x["exploited"] for x in expo(w, as_of=3)] == [False]
+    assert [x["exploited"] for x in expo(w, as_of=4)] == [True]
