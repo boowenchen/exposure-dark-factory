@@ -374,6 +374,131 @@ func TestStage4AcceptancesWithdrawalAndLateExploit(t *testing.T) {
 	}
 }
 
+func TestKnownCutoffExcludesFlagAcceptedAfterBoundary(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[{"team_id":"t1","token":"team"}],"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":3,"windows":[0,1,2,3,4,5,6]}],"feed_token":"feed","scanner_token":"scan","ops_token":"ops"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+	}
+	post := func(path, key, body, token string, status int) {
+		t.Helper()
+		h := http.Header{"Authorization": []string{"Bearer " + token}, "Idempotency-Key": []string{key}}
+		if got := requestApp(t, a, "POST", path, h, body); got.Code != status {
+			t.Fatalf("POST %s = %d %s; want %d", path, got.Code, got.Body.String(), status)
+		}
+	}
+	post("/releases", "r1", `{"package":"libz","version":"1.0.0","day":0}`, "feed", 201)
+	post("/releases", "r2", `{"package":"libz","version":"1.1.0","day":0}`, "feed", 201)
+	post("/releases", "r3", `{"package":"libz","version":"1.2.0","day":0}`, "feed", 201)
+	post("/advisories", "a1", `{"advisory_id":"A1","package":"libz","ranges":[{"introduced":"1.0.0","fixed":"1.2.0"}],"severity":50,"likelihood":10,"day":0}`, "feed", 201)
+	post("/deployments/d1/scans", "s1", `{"day":1,"packages":[{"package":"libz","version":"1.0.0"}]}`, "scan", 200)
+	post("/releases", "r4", `{"package":"pad","version":"1.0.0","day":5}`, "feed", 201)
+	post("/advisories/A1/exploited", "x1", `{"day":6,"since":4}`, "feed", 200)
+	ops := http.Header{"Authorization": []string{"Bearer ops"}}
+	exposures := requestApp(t, a, "GET", "/exposures?as_of=4&known=5", ops, "")
+	if exposures.Code != 200 {
+		t.Fatalf("exposures: %d %s", exposures.Code, exposures.Body.String())
+	}
+	var got struct {
+		Exposures []map[string]any `json:"exposures"`
+	}
+	if err := json.Unmarshal(exposures.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Exposures) != 1 || got.Exposures[0]["exploited"] != false {
+		t.Fatalf("known exposures = %s", exposures.Body.String())
+	}
+	summary := requestApp(t, a, "GET", "/summary?as_of=4&known=5", ops, "")
+	if summary.Code != 200 || !strings.Contains(summary.Body.String(), `"exploited_open":0`) || !strings.Contains(summary.Body.String(), `"risk":150`) {
+		t.Fatalf("known summary = %d %s", summary.Code, summary.Body.String())
+	}
+}
+
+func TestStage4ExportImportPreservesAmendWithdrawAndSinceFlag(t *testing.T) {
+	for _, scenario := range []string{"amend", "withdraw", "since"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, err := openApp(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = a.close() })
+			reset := `{"teams":[{"team_id":"t1","token":"team"}],"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":3,"windows":[0,1,2,3,4,5,6]}],"feed_token":"feed","scanner_token":"scan","ops_token":"ops"}`
+			if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+				t.Fatalf("reset: %d %s", got.Code, got.Body.String())
+			}
+			post := func(path, key, body, token string, status int) {
+				t.Helper()
+				h := http.Header{"Authorization": []string{"Bearer " + token}, "Idempotency-Key": []string{key}}
+				if got := requestApp(t, a, "POST", path, h, body); got.Code != status {
+					t.Fatalf("POST %s = %d %s; want %d", path, got.Code, got.Body.String(), status)
+				}
+			}
+			post("/releases", "r1", `{"package":"libz","version":"1.0.0","day":0}`, "feed", 201)
+			post("/releases", "r2", `{"package":"libz","version":"1.1.0","day":0}`, "feed", 201)
+			post("/releases", "r3", `{"package":"libz","version":"1.2.0","day":0}`, "feed", 201)
+			post("/advisories", "a1", `{"advisory_id":"A1","package":"libz","ranges":[{"introduced":"1.0.0","fixed":"1.2.0"}],"severity":50,"likelihood":10,"day":0}`, "feed", 201)
+			post("/deployments/d1/scans", "s1", `{"day":0,"packages":[{"package":"libz","version":"1.0.0"}]}`, "scan", 200)
+			switch scenario {
+			case "amend":
+				post("/advisories/A1/amendments", "m1", `{"day":1,"severity":9}`, "feed", 200)
+			case "withdraw":
+				post("/advisories/A1/withdrawal", "w1", `{"day":1}`, "feed", 200)
+			case "since":
+				post("/advisories/A1/exploited", "x1", `{"day":2,"since":1}`, "feed", 200)
+			}
+			blob, err := json.Marshal(a.exportState())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := requestApp(t, a, "POST", "/_test/import", nil, string(blob)); got.Code != 204 {
+				t.Fatalf("import export: %d %s", got.Code, got.Body.String())
+			}
+			if again, err := json.Marshal(a.exportState()); err != nil {
+				t.Fatal(err)
+			} else if !bytes.Equal(blob, again) {
+				t.Fatalf("export changed across round trip for %s", scenario)
+			}
+		})
+	}
+}
+
+func TestStage3ImportSetsScanAndKnownFloor(t *testing.T) {
+	a, err := openApp(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = a.close() })
+	reset := `{"teams":[{"team_id":"t1","token":"team"}],"deployments":[{"deployment_id":"d1","team_id":"t1","criticality":3,"windows":[0,1,2,3,4,5,6]}],"feed_token":"feed","scanner_token":"scan","ops_token":"ops"}`
+	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
+		t.Fatalf("reset: %d", got.Code)
+	}
+	stage3 := a.exportState()
+	stage3.SchemaVersion = 3
+	stage3.Highest = 8
+	blob, err := json.Marshal(stage3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := requestApp(t, a, "POST", "/_test/import", nil, string(blob)); got.Code != 204 {
+		t.Fatalf("import stage3: %d %s", got.Code, got.Body.String())
+	}
+	h := http.Header{"Authorization": []string{"Bearer scan"}, "Idempotency-Key": []string{"s1"}}
+	if got := requestApp(t, a, "POST", "/deployments/d1/scans", h, `{"day":7,"packages":[]}`); got.Code != 409 || !strings.Contains(got.Body.String(), "stale_time") {
+		t.Fatalf("pre-floor scan = %d %s", got.Code, got.Body.String())
+	}
+	ops := http.Header{"Authorization": []string{"Bearer ops"}}
+	if got := requestApp(t, a, "GET", "/exposures?as_of=6&known=7", ops, ""); got.Code != 422 {
+		t.Fatalf("known below imported floor = %d %s", got.Code, got.Body.String())
+	}
+	if got := requestApp(t, a, "GET", "/exposures?as_of=6&known=8", ops, ""); got.Code != 200 {
+		t.Fatalf("known at imported floor = %d %s", got.Code, got.Body.String())
+	}
+}
+
 func TestCanonicalJSONPreservesArrayOrderAndValues(t *testing.T) {
 	left, err := canonicalJSON([]byte(`{"windows":[1,3]}`))
 	if err != nil {

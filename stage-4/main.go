@@ -122,6 +122,7 @@ type scanRecord struct {
 type changeRecord struct {
 	DeploymentID string `json:"deployment_id"`
 	Day          int    `json:"day"`
+	Sequence     uint64 `json:"sequence,omitempty"`
 	Criticality  *int   `json:"criticality,omitempty"`
 	Windows      *[]int `json:"windows,omitempty"`
 }
@@ -150,6 +151,7 @@ type storedState struct {
 	Plans              map[string]any                `json:"plans"`
 	Idempotency        map[string]idemRecord         `json:"idempotency"`
 	AsOfFloor          int                           `json:"as_of_floor,omitempty"`
+	ScanFloor          int                           `json:"scan_floor,omitempty"`
 	Acceptances        []acceptanceRecord            `json:"acceptances,omitempty"`
 	MomentSequence     uint64                        `json:"moment_sequence,omitempty"`
 	KnownEvents        []knownEvent                  `json:"known_events,omitempty"`
@@ -947,7 +949,7 @@ func (a *app) reset(w http.ResponseWriter, r *http.Request) {
 func (a *app) importState(w http.ResponseWriter, r *http.Request) {
 	b, err := readBody(r)
 	var next storedState
-	if err != nil || !hasRequiredTopFields(b, "teams", "tokens", "ever_tokens", "deployments", "releases", "advisories", "exposures", "exposure_history", "scans", "changes", "highest_day", "plans", "idempotency") || decode(b, &next) != nil || !validState(&next) {
+	if err != nil || !hasRequiredTopFields(b, "teams", "tokens", "ever_tokens", "deployments", "releases", "advisories", "exposures", "exposure_history", "scans", "changes", "highest_day", "plans", "idempotency") || decode(b, &next) != nil {
 		fail(w, 422, "validation_failed")
 		return
 	}
@@ -957,6 +959,13 @@ func (a *app) importState(w http.ResponseWriter, r *http.Request) {
 	if _, hasStage3Releases := fields["release_records"]; hasStage3Releases {
 		stage3Export = true // compatibility with stage-3 exports made before the marker
 	}
+	if stage3Export {
+		next.Highest = highestDatedDay(&next)
+	}
+	if !validState(&next) {
+		fail(w, 422, "validation_failed")
+		return
+	}
 	if !stage3Export {
 		// Stage-1/2 formats have no retained as_of history, so the imported snapshot day
 		// is the earliest queryable point. Stage-3 exports preserve their existing floor.
@@ -965,12 +974,88 @@ func (a *app) importState(w http.ResponseWriter, r *http.Request) {
 		next.SchemaVersion = 3
 	}
 	if next.SchemaVersion == 3 {
+		next.ScanFloor = highestDatedDay(&next)
+	}
+	if next.SchemaVersion == 3 {
 		next.SchemaVersion = 4
 	}
 	a.s = next
 	a.rebuildHistoryIndexes()
 	a.invalidateSummaryCache()
 	w.WriteHeader(204)
+}
+
+func highestDatedDay(s *storedState) int {
+	highest := s.Highest
+	consider := func(day int) {
+		if day > highest {
+			highest = day
+		}
+	}
+	for _, versions := range s.Releases {
+		for _, day := range versions {
+			consider(day)
+		}
+	}
+	for _, record := range s.ReleaseRecords {
+		consider(record.Day)
+	}
+	for _, advisory := range s.Advisories {
+		if advisory == nil {
+			continue
+		}
+		consider(advisory.Day)
+		if advisory.Exploited != nil {
+			consider(*advisory.Exploited)
+		}
+		if advisory.AmendedDay != nil {
+			consider(*advisory.AmendedDay)
+		}
+		if advisory.WithdrawnDay != nil {
+			consider(*advisory.WithdrawnDay)
+		}
+		for _, amendment := range advisory.Amendments {
+			consider(amendment.Day)
+		}
+	}
+	for _, scan := range s.Scans {
+		consider(scan.Day)
+	}
+	for _, deployment := range s.Deployments {
+		if deployment != nil && deployment.LastScan != nil {
+			consider(*deployment.LastScan)
+		}
+	}
+	for _, record := range s.ExposureHistory {
+		consider(record.OpenedDay)
+		if record.ClosedDay != nil {
+			consider(*record.ClosedDay)
+		}
+	}
+	for _, record := range s.Exposures {
+		consider(record.OpenedDay)
+		if record.ClosedDay != nil {
+			consider(*record.ClosedDay)
+		}
+	}
+	for _, change := range s.Changes {
+		consider(change.Day)
+	}
+	for _, acceptance := range s.Acceptances {
+		consider(acceptance.From)
+	}
+	for day := range s.Plans {
+		if parsed, err := strconv.Atoi(day); err == nil {
+			consider(parsed)
+		}
+	}
+	for _, freeze := range s.Freezes {
+		consider(freeze.Day)
+	}
+	for _, event := range s.KnownEvents {
+		consider(event.Day)
+	}
+	return highest
 }
 
 func normalizeStateEcosystems(s *storedState) bool {
@@ -1212,15 +1297,13 @@ func validState(s *storedState) bool {
 		if d == nil || adv == nil || e.Package != adv.Package || ecosystemField(e.Ecosystem) != ecosystemField(adv.Ecosystem) || e.OpenedDay < 0 || e.OpenedDay > s.Highest || !releasedEquivalent(s, packageKey(ecosystemField(e.Ecosystem), e.Package), e.Version) {
 			return false
 		}
-		delay := 30
-		if adv.Severity >= 90 {
-			delay = 7
-		} else if adv.Severity < 40 {
-			delay = 180
-		} else if adv.Severity < 70 {
-			delay = 90
-		}
-		if e.FixBy != e.OpenedDay+delay {
+		delay := e.FixBy - e.OpenedDay
+		if s.SchemaVersion < 4 {
+			delay = severityDelay(adv.Severity)
+			if e.FixBy != e.OpenedDay+delay {
+				return false
+			}
+		} else if delay != 7 && delay != 30 && delay != 90 && delay != 180 {
 			return false
 		}
 		if e.ClosedDay != nil {
@@ -1234,7 +1317,7 @@ func validState(s *storedState) bool {
 			}
 			openHistory[key] = true
 			cur, ok := s.Exposures[key]
-			if !ok || cur.OpenedDay != e.OpenedDay || cur.FixBy != e.FixBy || cur.Version != e.Version {
+			if !ok || cur.OpenedDay != e.OpenedDay || (s.SchemaVersion < 4 && cur.FixBy != e.FixBy) || cur.Version != e.Version {
 				return false
 			}
 		}
@@ -1778,7 +1861,11 @@ func (a *app) scan(w http.ResponseWriter, b []byte, id string) {
 		}
 		next[pk] = p.Version
 	}
-	if x.Day < a.s.Highest-14 {
+	minimumDay := a.s.Highest - 14
+	if minimumDay < a.s.ScanFloor {
+		minimumDay = a.s.ScanFloor
+	}
+	if x.Day < minimumDay {
 		fail(w, 409, "stale_time")
 		return
 	}
@@ -1911,7 +1998,7 @@ func (a *app) change(w http.ResponseWriter, b []byte, id string) {
 		v := append([]int{}, (*x.Windows)...)
 		windows = &v
 	}
-	a.s.Changes = append(a.s.Changes, changeRecord{DeploymentID: id, Day: x.Day, Criticality: crit, Windows: windows})
+	a.s.Changes = append(a.s.Changes, changeRecord{DeploymentID: id, Day: x.Day, Sequence: a.nextMoment(), Criticality: crit, Windows: windows})
 	a.s.Highest = x.Day
 	writeJSON(w, 200, map[string]any{"deployment": a.deploymentJSON(d)})
 }
@@ -1978,7 +2065,7 @@ func (a *app) deploymentViewsAtBefore(day int, cutoff uint64) map[string]*deploy
 	hasScan := make(map[string]bool, len(views))
 	for i := range a.s.Scans {
 		s := &a.s.Scans[i]
-		if s.Day <= day && s.Sequence <= cutoff && (!hasScan[s.DeploymentID] || s.Day >= lastDay[s.DeploymentID] || s.Day == lastDay[s.DeploymentID]) {
+		if s.Day <= day && s.Sequence < cutoff && (!hasScan[s.DeploymentID] || s.Day >= lastDay[s.DeploymentID] || s.Day == lastDay[s.DeploymentID]) {
 			if view := views[s.DeploymentID]; view != nil {
 				view.Packages = s.Packages
 				scanDay := s.Day
@@ -1990,7 +2077,7 @@ func (a *app) deploymentViewsAtBefore(day int, cutoff uint64) map[string]*deploy
 	}
 	for _, ch := range a.s.Changes {
 		view := views[ch.DeploymentID]
-		if view == nil || ch.Day > day {
+		if view == nil || ch.Day > day || ch.Sequence >= cutoff {
 			continue
 		}
 		if ch.Criticality != nil {
@@ -2027,21 +2114,21 @@ func (a *app) exposuresAtBefore(day int, cutoff uint64) []exposure {
 	events := make([]event, 0, len(a.s.Scans)+len(a.s.Advisories)*2)
 	for i := range a.s.Scans {
 		s := &a.s.Scans[i]
-		if s.Day <= day && s.Sequence <= cutoff {
+		if s.Day <= day && s.Sequence < cutoff {
 			events = append(events, event{day: s.Day, seq: s.Sequence, kind: 's', dep: s.DeploymentID, scan: s})
 		}
 	}
 	for id, v := range a.s.Advisories {
-		if v.Day <= day && v.PublishedSeq <= cutoff {
+		if v.Day <= day && v.PublishedSeq < cutoff {
 			events = append(events, event{day: v.Day, seq: v.PublishedSeq, kind: 'p', adv: id})
 		}
 		for i := range v.Amendments {
 			am := &v.Amendments[i]
-			if am.Day <= day && am.Sequence <= cutoff {
+			if am.Day <= day && am.Sequence < cutoff {
 				events = append(events, event{day: am.Day, seq: am.Sequence, kind: 'a', adv: id, amend: am})
 			}
 		}
-		if v.WithdrawnDay != nil && *v.WithdrawnDay <= day && v.WithdrawnSeq <= cutoff {
+		if v.WithdrawnDay != nil && *v.WithdrawnDay <= day && v.WithdrawnSeq < cutoff {
 			events = append(events, event{day: *v.WithdrawnDay, seq: v.WithdrawnSeq, kind: 'w', adv: id})
 		}
 	}
@@ -2165,7 +2252,7 @@ func (a *app) acceptedUntil(deploymentID, advisoryID string, day int) *int {
 func (a *app) acceptedUntilBefore(deploymentID, advisoryID string, day int, cutoff uint64) *int {
 	var highest *int
 	for _, v := range a.s.Acceptances {
-		if v.Sequence > cutoff {
+		if v.Sequence >= cutoff {
 			continue
 		}
 		if v.DeploymentID == deploymentID && v.AdvisoryID == advisoryID && v.From <= day && day <= v.Until && (highest == nil || v.Until > *highest) {
@@ -2188,11 +2275,11 @@ func (a *app) advisoryAtBefore(id string, day int, cutoff uint64) *advisory {
 		c.RangeJSON = append([]rangeJSON(nil), v.InitialRanges...)
 		c.Severity = v.InitialSeverity
 	}
-	if c.PublishedSeq > cutoff || c.Day > day {
+	if c.PublishedSeq >= cutoff || c.Day > day {
 		return nil
 	}
 	for _, am := range v.Amendments {
-		if am.Day > day || am.Sequence > cutoff {
+		if am.Day > day || am.Sequence >= cutoff {
 			continue
 		}
 		if am.Ranges != nil {
@@ -2202,10 +2289,10 @@ func (a *app) advisoryAtBefore(id string, day int, cutoff uint64) *advisory {
 			c.Severity = *am.Severity
 		}
 	}
-	if c.ExploitedSeq > cutoff || c.Exploited != nil && *c.Exploited > day {
+	if c.ExploitedSeq >= cutoff || c.Exploited != nil && *c.Exploited > day {
 		c.Exploited = nil
 	}
-	if c.WithdrawnSeq > cutoff || c.WithdrawnDay != nil && *c.WithdrawnDay > day {
+	if c.WithdrawnSeq >= cutoff || c.WithdrawnDay != nil && *c.WithdrawnDay > day {
 		c.WithdrawnDay = nil
 	}
 	return &c
@@ -2231,7 +2318,7 @@ func (a *app) knownValid(r *http.Request, asOf *int) bool {
 		return false
 	}
 	n, err := strconv.Atoi(values[0])
-	return err == nil && n >= *asOf && n <= a.s.Highest
+	return err == nil && n >= *asOf && n >= a.s.ScanFloor && n <= a.s.Highest
 }
 func (a *app) knownCutoff(r *http.Request) uint64 {
 	values := r.URL.Query()["known"]
