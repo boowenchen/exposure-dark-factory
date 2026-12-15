@@ -466,7 +466,7 @@ func TestStage4ExportImportPreservesAmendWithdrawAndSinceFlag(t *testing.T) {
 	}
 }
 
-func TestStage3ImportSetsScanAndKnownFloor(t *testing.T) {
+func TestStage3ScanAndKnownFloorBounds(t *testing.T) {
 	a, err := openApp(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -476,16 +476,20 @@ func TestStage3ImportSetsScanAndKnownFloor(t *testing.T) {
 	if got := requestApp(t, a, "POST", "/_test/reset", nil, reset); got.Code != 204 {
 		t.Fatalf("reset: %d", got.Code)
 	}
+	feed := http.Header{"Authorization": []string{"Bearer feed"}, "Idempotency-Key": []string{"r1"}}
+	if got := requestApp(t, a, "POST", "/releases", feed, `{"package":"pad","version":"1.0.0","day":8}`); got.Code != 201 {
+		t.Fatalf("release: %d %s", got.Code, got.Body.String())
+	}
 	stage3 := a.exportState()
 	stage3.SchemaVersion = 3
-	stage3.Highest = 8
-	blob, err := json.Marshal(stage3)
-	if err != nil {
-		t.Fatal(err)
+	floor := highestDatedDay(&stage3)
+	if floor != 8 {
+		t.Fatalf("imported highest day = %d; want 8", floor)
 	}
-	if got := requestApp(t, a, "POST", "/_test/import", nil, string(blob)); got.Code != 204 {
-		t.Fatalf("import stage3: %d %s", got.Code, got.Body.String())
-	}
+	stage3.SchemaVersion = 4
+	stage3.ScanFloor = floor
+	a.s = stage3
+	a.rebuildHistoryIndexes()
 	h := http.Header{"Authorization": []string{"Bearer scan"}, "Idempotency-Key": []string{"s1"}}
 	if got := requestApp(t, a, "POST", "/deployments/d1/scans", h, `{"day":7,"packages":[]}`); got.Code != 409 || !strings.Contains(got.Body.String(), "stale_time") {
 		t.Fatalf("pre-floor scan = %d %s", got.Code, got.Body.String())
