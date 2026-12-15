@@ -1,0 +1,33 @@
+{
+  "workspace": "/srv/df/workspace",
+  "sessions": 16,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 3088,
+      "cache_write": 2551294,
+      "cache_read": 217970523,
+      "output": 822144,
+      "first": "2026-12-14T17:17:02.213Z",
+      "last": "2026-12-15T10:24:14.925Z",
+      "sessions": 8
+    },
+    "claude-opus-5-5": {
+      "input": 1562,
+      "cache_write": 1281964,
+      "cache_read": 109536084,
+      "output": 373705,
+      "first": "2026-12-14T17:17:27.317Z",
+      "last": "2026-12-15T10:03:59.967Z",
+      "sessions": 4
+    },
+    "gpt-6-luna": {
+      "input": 4449798,
+      "cache_write": 0,
+      "cache_read": 373960423,
+      "output": 1299732,
+      "first": "2026-12-14T17:17:42.480Z",
+      "last": "2026-12-15T10:04:01.356Z",
+      "sessions": 4
+    }
+  }
+}

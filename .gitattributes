@@ -1,1 +1,3 @@
 * text=auto eol=lf
+room*.json -text
+usage.json -text

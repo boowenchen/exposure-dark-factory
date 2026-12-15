@@ -1,0 +1,26 @@
+# Third-Party Notices
+
+## Shipped Runtime Binaries (`stage-1/` through `stage-4/`)
+
+All shipped Exposure service binaries (`stage-1/go.mod` through `stage-4/go.mod`) declare `module exposure` (`go 1.23`) with zero external Go modules. Container images are built offline (`GOPROXY=off GOSUMDB=off CGO_ENABLED=0 go build -mod=readonly`) and packaged into `FROM scratch` final images.
+
+- **Go Standard Library (Go 1.23)**
+  - License: BSD-3-Clause
+  - Copyright (c) 2009 The Go Authors. All rights reserved.
+  - Source: https://go.dev/LICENSE
+- **Build-Time Base Image (`golang:1.23-alpine`)**
+  - Used exclusively in the multi-stage Docker build stage; not included in the shipped `FROM scratch` runtime image.
+
+## Development & Verification Dependencies (Not Shipped in Container Images)
+
+The independent black-box verification suites under `stage-1/verification/` through `stage-4/verification/` use the following Python packages:
+
+- **pytest**
+  - License: MIT
+  - Source: https://github.com/pytest-dev/pytest
+- **httpx**
+  - License: BSD-3-Clause
+  - Source: https://github.com/encode/httpx
+- **playwright (playwright-python)** (optional; used in `stage-2..4/verification/test_dashboard.py`)
+  - License: Apache-2.0
+  - Source: https://github.com/microsoft/playwright-python

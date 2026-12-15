@@ -465,3 +465,81 @@ CPUs 0-1 and the client to CPUs 2-3 under `/srv/df/ops/heavy`.
 - Coordinator: build, vet, unit tests and build-context check re-run at the hub head. Stage 4
   is sealed on that evidence, subject to the limitations in S4.6, notably the `known`
   mixed-burst tail, which exceeds the 1 s limit, and the unbuilt container image.
+
+---
+
+## Operator Delivery & Official Verification Appendix
+
+*Added by the operator after sealing `/srv/df/workspace/hub.git` at `41196a8370c34b5c76abe44780ec6906ecf4ac01`. All factory-written sections above are preserved byte-for-byte unchanged.*
+
+### 1. Operator Factory Design & Controls Summary
+
+The Exposure build was organized as a four-seat, three-model autonomous factory engineered to catch, isolate, and recover from defects without human intervention:
+
+- **Role & model separation**: Coordinator (`claude-sonnet-5-5`, Claude Code) owned scope matrices, ambiguity rulings, resource queuing, and sealing; Implementer (`gpt-6-luna`, Codex) owned Go production code, container build files, and unit tests; Verifier (`claude-sonnet-5-5`, Claude Code) built independent black-box Python spec oracles (`refmodel..4.py`) before reading product source; Optimizer (`claude-opus-5-5`, Claude Code) owned `policy/` and `bench/`. Separating implementation from spec-derived verification and optimization across distinct seats and models prevented confirmation bias.
+- **Bare Hub ownership & stage immutability**: All seats pushed linearly (`git pull --rebase`, no merges/force-pushes) to `/srv/df/workspace/hub.git`, where path ownership prevented cross-seat overwrites and `/srv/df/ops/archive-stage N` copied sealed predecessor files unchanged in dedicated `copy(stage-N)` commits.
+- **Contention & clean-room controls**: Heavy benchmarks, volume loads, and Go test runs serialized through `/srv/df/ops/heavy` (`flock -n`, pinned CPUs 0–1 service / 2–3 client) under Coordinator queuing. Specifications were released one stage at a time read-only (`0444`) under `/srv/df/released/stage-N`; builds ran offline (`GOPROXY=off GOSUMDB=off CGO_ENABLED=0`) into `FROM scratch`.
+- **Concrete autonomous defect recovery**: Independent verification caught and forced fixes for Stage 1 global-lock write stalls (`1486df1 -> 960b554`: 50-way burst `4,001 ms -> 196 ms`) and a missing `persistence.go` in `Dockerfile` (`00427ae`, introducing `check-build-context.sh`); Stage 3 full-volume plan/advisory scaling (`c753b13 -> 4e50e32`: `POST /plans` `3.4–23 s -> 194 ms p50`, `POST /advisories` `1.8–2.2 s -> 4.9 ms p50`); Stage 4 policy search non-determinism (`713d50c`, 30/30 consecutive pass), replay/RSS bottlenecks (`80b380a -> 05d3672`: plan max `1,407 -> 262 ms` on `8777b6a`, burst RSS `1.94–2.5 GB -> ~0.4 GB`), `known` export/import regressions (`59354b8`: 304/304 random replays), and 180-day `kill -9` restart latency (`ccb6ddb -> d466b54 / 10f3464`: median `11.3 s -> 3.56 s`, worst-case 2.90 MB tail `4.31 s`).
+
+### 2. Stage 2 Provenance Summary
+
+*Disclosure*: The autonomous Coordinator omitted a standalone Stage 2 narrative section when sealing `FACTORY.md` at `41196a8`. Stage 2 is nonetheless fully evidenced in `room-2.json`, `stage-2/`, and `stage-2/bench/RESULTS.md`:
+
+- **Sealed revision**: Product `0dc9fdbe3ac7fb5c2c18b9cff84a48ef9a7c703f` (stage tip `3da26e0ddf7eebe0f47f0c56721e6bb9232b52c8`), built on an unchanged copy of `stage-1/`.
+- **Scope delivered**: Multi-ecosystem version ordering (`version/`), release yanks, maintenance freezes, embedded single-page dashboard (`dashboard.go`, zero external URLs), shared-slot greedy planner (`968118a`), and Stage-1 export import.
+- **Measured evidence (`room-2.json`, 795 messages, 1,966.8 s span)**: Optimizer e2e (`stage-2/bench/RESULTS.md`) achieved loss ratio **0.418** on held-out seed 101 default (`22,307,718` vs `53,325,461` baseline, slowest req `0.129 s`), **0.394** on seed 102, and **0.299** on largest-size seed 201 (`77,975,184` vs `261,110,927`) with 0 invalid plans. Verifier closed D1 (empty ecosystem `""` -> 422) and Q1 (yank `day` echo) on `0dc9fdb`, passing functional, Playwright desktop+mobile dashboard, sealed Stage-1 binary import, full-volume, 50-in-flight burst, and `kill -9` durability checks.
+
+### 3. Sealed Git Revisions
+
+| Scope | Short SHA | Full Commit SHA | Notes |
+|---|---|---|---|
+| `stage-1/` product | `00427ae` | `00427ae41367dc4ee2e1495d21af81df659486bb` | Go source `960b55435513d82d221443b3a0ce85bd49b3b639`; stage tip `1c140d33ae8bfe4ee1aebd652d2301ff1a32a78b` |
+| `stage-2/` product | `0dc9fdb` | `0dc9fdbe3ac7fb5c2c18b9cff84a48ef9a7c703f` | Stage tip `3da26e0ddf7eebe0f47f0c56721e6bb9232b52c8` |
+| `stage-3/` product | `4e50e32` | `4e50e32fa51ede9721be30b728f909b69f880824` | Stage tip `a9c8411866c4fc37e07402799270cb6c0d94b880` |
+| `stage-4/` product | `10f3464` | `10f3464b35c5bb3a16a92bbd16631b47e0bd1553` | Stage tip `da5a63f0d9edc13e55aed6fa652250c220077c61` |
+| Sealed factory docs (`hub.git` HEAD) | `41196a8` | `41196a8370c34b5c76abe44780ec6906ecf4ac01` | Final autonomous factory commit prior to operator delivery packaging |
+
+### 4. Unmodified Room Exports & Usage Accounting Checksums
+
+| File | Bytes | Messages (User / Agent text) | Measured Span (s) | SHA-256 |
+|---|---:|---:|---:|---|
+| `room-1.json` | 1,346,824 | 1,068 (1 / 45) | 4,163.9 | `6a2128e227a84e56fe9fb3fb727eb1e2d740cc27a5d8512267b8ce17e806eb2c` |
+| `room-2.json` | 991,764 | 795 (1 / 37) | 1,966.8 | `74ec3d86646c3621f2bea223f1270d189e3df78577d3b78c1bb457212bc2b13e` |
+| `room-3.json` | 1,849,674 | 1,468 (1 / 42) | 4,917.7 | `e229099d131cd3e0410db84c33bc2d53e727887db0079d9b6d72ea5c6ad2efca` |
+| `room-4.json` | 7,346,968 | 5,559 (2 / 198) | 49,508.1 | `1d4f2c4180c159a49a3f88be45c1d1c9644e4b49a7ec50df67dc97d1545d66e1` |
+| **Subtotal (4 Rooms)** | **11,535,230** | **8,890 (5 / 322)** | **60,556.4** | Measured room span (incl. quota pause): **16.82 h** |
+| `usage.json` | 799 | — | — | `14b9e8c4d929b48698576354582c7c077ca29a71ddefb062a3147c499ce0fe69` |
+| **Grand Total (5 Exports)** | **11,536,029** | — | — | All 5 files stored with `-text` in `.gitattributes` (mode `100644`) |
+
+*Operational note on `room-4.json`*: In addition to the initial Stage 4 dispatch (`idx=4`, `2026-12-14T20:38:24.735Z`), `room-4.json` records an infrastructure quota-exhaustion error on the Implementer seat (`idx=278`, `id=5a9d811d-24ce-4e89-b0f0-93709774c263`, `senderType=Agent`, `messageType=error`, `2026-12-15T01:03:24.690Z`: `"You’ve hit your usage limit. Upgrade to Plus to continue using Codex..."`). Sixteen minutes and fifty-nine seconds later (`idx=279`, `2026-12-15T01:20:23.439Z`), after restoring Codex quota, the operator sent a single operational resume ping: `"Codex quota restored; continue autonomous Stage 4 work from your current working tree and coordinate with the band until sealed."` It contains zero specification, code, test, or architectural guidance, and `room-4.json` is shipped byte-for-byte unmodified from Band.
+
+### 5. Token & Model Spend Accounting (`usage.json` & `harness/usage.py` Rates)
+
+Workspace: `/srv/df/workspace` — **16 factory sessions** across 3 models (`PRICES` from `kickoff/harness/usage.py`, rev `4c87496`):
+
+| Model | Seats | Sess. | Input | Cache Write | Cache Read | Output | Total Tokens | API-Equivalent Spend |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `claude-sonnet-5-5` | Coordinator, Verifier | 8 | 3,088 | 2,551,294 | 217,970,523 | 822,144 | 221,347,049 | $36.40 |
+| `claude-opus-5-5` | Optimizer | 4 | 1,562 | 1,281,964 | 109,536,084 | 373,705 | 111,193,315 | $35.80 |
+| **Anthropic Subtotal** | **3 seats** | **12** | **4,650** | **3,833,258** | **327,506,607** | **1,195,849** | **332,540,364** | **$72.20** |
+| `gpt-6-luna` | Implementer | 4 | 4,449,798 | 0 | 373,960,423 | 1,299,732 | 379,709,953 | Unpriced in `usage.py` (Codex sub) |
+| **Total (All Models)** | **4 seats** | **16** | **4,454,448** | **3,833,258** | **701,467,030** | **2,495,581** | **712,250,317** | **$72.20 + Codex subscription** |
+
+*Accounting note*: One pre-run operator `/tmp` authentication smoke test (5 tokens, outside `/srv/df/workspace`, not a factory session) is excluded from `usage.json`. `gpt-6-luna` is absent from `harness/usage.py`'s `PRICES` table and was executed under a Codex subscription; no rate is guessed.
+
+### 6. Official Verification Harness Results (Isolated Docker)
+
+Although the `factory` user had no Docker socket access during autonomous construction, the operator ran the official kickoff harness (`4c87496`) against the unmodified sealed stages in isolated Docker mode (internal Docker network, no outbound egress):
+
+- **Official Offline Check (`python -m harness check --track exposure <repo>`)**: `ok` (exit 0) — official Gates 1, 2, and the mandate portion of Gate 4 pass; zero credential matches, zero vocabulary violations.
+- **Official Isolated Docker Run (`python -m harness run --track exposure --repo <repo> --mode isolated --all`)**:
+  - **Result**: **4/4 stages PASS**, `highest_contiguous: 4`, `share: 1.0`, `overshoot: null` on every stage (`preview: true`; organizers run the full held-back judging suite).
+  - **`stage-1/`**: claims stage 1 on shipped preview checks (`stage-1` 8/8 PASS, `stage-2` fail as expected).
+  - **`stage-2/`**: claims stage 2 on shipped preview checks (`stage-1` 8/8 PASS, `stage-2` 12/12 PASS with live `stage-1 -> stage-2` upgrade container, `stage-3` fail as expected).
+  - **`stage-3/`**: claims stage 3 on shipped preview checks (`stage-1` 8/8 PASS, `stage-2` 12/12 PASS, `stage-3` 6/6 PASS with live `stage-1 -> stage-2 -> stage-3` upgrade chain, `stage-4` fail as expected).
+  - **`stage-4/`**: claims stage 4 on shipped preview suite (`preview: true`, **32/32 checks PASS**: stage-1 8/8, stage-2 12/12, stage-3 6/6, stage-4 6/6; **0 leaks**, **0 fabrications**; full `stage-1 -> stage-2 -> stage-3 -> stage-4` upgrade chain built `FROM scratch` and verified in isolated Docker).
+
+### 7. Zero Manual Product Edits & Provenance Proof
+
+- **Zero product/mandate edits**: `git diff --name-status 41196a8 HEAD` proves zero modifications to `stage-1/`, `stage-2/`, `stage-3/`, `stage-4/`, and `mandates/`. The sole operator delivery commit on top of `41196a8` adds/updates only root delivery metadata (`LICENSE`, `THIRD_PARTY_NOTICES`, `.gitignore`, `.gitattributes`, `README.md`, this appendix in `FACTORY.md`) and commits the unmodified exports (`room-1..4.json`, `usage.json`).
+- **Export byte-integrity**: SHA-256 parity between the committed files (table §4 above) and the raw Band full-session downloads / `harness usage` output proves `room-1..4.json` and `usage.json` are byte-for-byte unmodified.
