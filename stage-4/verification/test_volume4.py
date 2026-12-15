@@ -140,7 +140,7 @@ def test_burst_50_with_late_scans_known_and_amendments():
         while time.monotonic() < stop:
             n += 1
             try:
-                k = r.random()
+                k = r.random() * (0.62 if os.environ.get("BURST_READ_ONLY") else 1.0)     # reads are k < .62
                 dep = f"dep{r.randrange(300):03d}"
                 a = r.randint(0, hi)
                 kn = r.randint(a, hi)
