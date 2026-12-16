@@ -541,5 +541,203 @@ Although the `factory` user had no Docker socket access during autonomous constr
 
 ### 7. Zero Manual Product Edits & Provenance Proof
 
-- **Zero product/mandate edits**: `git diff --name-status 41196a8 HEAD` proves zero modifications to `stage-1/`, `stage-2/`, `stage-3/`, `stage-4/`, and `mandates/`. The sole operator delivery commit on top of `41196a8` adds/updates only root delivery metadata (`LICENSE`, `THIRD_PARTY_NOTICES`, `.gitignore`, `.gitattributes`, `README.md`, this appendix in `FACTORY.md`) and commits the unmodified exports (`room-1..4.json`, `usage.json`).
+- **Zero product/mandate edits**: `git diff --name-status 41196a8 HEAD` proves zero modifications to `stage-1/`, `stage-2/`, `stage-3/`, `stage-4/`, and `mandates/`. Operator delivery commits on top of `41196a8` touch only root delivery metadata (`LICENSE`, `THIRD_PARTY_NOTICES`, `.gitignore`, `.gitattributes`, `README.md`, this appendix in `FACTORY.md`) and the unmodified exports (`room-1..4.json`, `usage.json`).
 - **Export byte-integrity**: SHA-256 parity between the committed files (table §4 above) and the raw Band full-session downloads / `harness usage` output proves `room-1..4.json` and `usage.json` are byte-for-byte unmodified.
+
+### 8. Reproducible Factory Bootstrap Guide
+
+This guide enables another team to stand up the identical four-seat Dark Factory from `FACTORY.md` and `mandates/` on a clean Linux or WSL2 host without relying on any track-specific assumptions.
+
+#### 8.1 Prerequisites & Host Isolation
+
+- **Host environment**: Dedicated OS user (`factory`) on Linux or WSL2 (Ubuntu 24.04+), with Git, Python 3.12+, Go 1.23+, Docker Engine (accessible only to the operator account for outside-the-room verification, not required by agent seats), and **Band Desktop** (`v0.6.3`, tool-call logging enabled).
+- **Clean-room directory boundary**: Place all factory paths under `/srv/df/` (never inside a developer's personal workspace or any ancestor directory containing `CLAUDE.md`, `AGENTS.md`, or inherited MCP/plugin configs).
+- **Per-seat CLI config isolation**: Initialize empty config directories per seat so seats cannot inherit global instructions, hooks, plugins, or session history:
+  - Claude Code seats (`coordinator`, `verifier`, `optimizer`): separate `CLAUDE_CONFIG_DIR` (`/srv/df/config/claude-<seat>`) with minimal auth settings and non-interactive execution enabled. Confirm `CLAUDE_CODE_SUBAGENT_MODEL` is unset and `~/.claude.json` contains no inherited MCP entries.
+  - Codex seat (`implementer`): separate `CODEX_HOME` (`/srv/df/config/codex-implementer`) configured for autonomous non-interactive execution inside the isolated workspace.
+- **Keep the official kickoff out of reach**: Store the official buildathon repository (`kickoff/`) in an operator-only directory inaccessible to the `factory` seat user (`chmod 0700`). Only copy authorized single-stage files into `/srv/df/released/stage-N/` (mode `0444`) immediately before opening Room N.
+
+#### 8.2 Workspace Topology & Bare Hub Setup
+
+```text
+/srv/df/
+├── workspace/
+│   ├── hub.git/                 # Bare Git hub with pre-receive ownership enforcement
+│   ├── seats/
+│   │   ├── coordinator/         # Dedicated clone (coordinator@factory.invalid)
+│   │   ├── implementer/         # Dedicated clone (implementer@factory.invalid)
+│   │   ├── verifier/            # Dedicated clone (verifier@factory.invalid)
+│   │   └── optimizer/           # Dedicated clone (optimizer@factory.invalid)
+│   └── delivery/                # Operator read/verification clone
+├── released/
+│   └── stage-N/                 # Read-only (0444) current-stage spec & authorized fixtures
+├── ops/
+│   ├── heavy                    # flock -n mutex wrapper for CPU/IO-heavy checks
+│   ├── archive-stage            # Byte-identical cross-stage owned-file copier
+│   └── scan-secrets             # Sanitized pre-commit credential scanner
+└── locks/
+    └── heavy.lock
+```
+
+Bootstrap commands (run once before Stage 1):
+
+```bash
+# 1. Create directory structure
+sudo mkdir -p /srv/df/workspace/seats /srv/df/released /srv/df/ops /srv/df/locks
+sudo chown -R factory:factory /srv/df/workspace /srv/df/locks
+
+# 2. Initialize bare hub and seed root metadata + frozen mandates
+git init --bare --initial-branch=main /srv/df/workspace/hub.git
+git clone /srv/df/workspace/hub.git /srv/df/workspace/delivery
+cd /srv/df/workspace/delivery
+cp -r /path/to/repo/mandates ./mandates
+printf '* text=auto eol=lf
+room-*.json -text
+usage.json -text
+' > .gitattributes
+git add mandates .gitattributes
+git -c user.name="Operator" -c user.email="operator@factory.invalid"     commit -m "chore: seed generic role mandates and line-ending policy"
+git push -u origin main
+
+# 3. Create one isolated clone per seat with linear-history rebase defaults
+for seat in coordinator implementer verifier optimizer; do
+  git clone /srv/df/workspace/hub.git "/srv/df/workspace/seats/${seat}"
+  git -C "/srv/df/workspace/seats/${seat}" config user.name "${seat}"
+  git -C "/srv/df/workspace/seats/${seat}" config user.email "${seat}@factory.invalid"
+  git -C "/srv/df/workspace/seats/${seat}" config pull.rebase true
+  git -C "/srv/df/workspace/seats/${seat}" config rebase.autoStash false
+done
+```
+
+#### 8.3 Bare Hub `pre-receive` Ownership & Immutability Hook
+
+Install `/srv/df/workspace/hub.git/hooks/pre-receive` (owned by the operator, `chmod 0755`, unreadable/unwritable by seats to edit) and keep the active stage number in `/srv/df/ops/current_stage` (updated by the operator from `1` to `2`, `3`, `4` only after sealing the prior stage).
+
+| Seat | Git Author Email | Write Allowlist (Active Stage `N`) |
+|---|---|---|
+| Coordinator | `coordinator@factory.invalid` | `README.md`, `FACTORY.md`, `LICENSE`, `THIRD_PARTY_NOTICES`, `.gitignore`, `.gitattributes` |
+| Implementer | `implementer@factory.invalid` | `stage-N/**` excluding `stage-N/verification/**`, `stage-N/policy/**`, `stage-N/bench/**` |
+| Verifier | `verifier@factory.invalid` | `stage-N/verification/**` |
+| Optimizer | `optimizer@factory.invalid` | `stage-N/policy/**`, `stage-N/bench/**` |
+
+Core hook enforcement logic (`/srv/df/workspace/hub.git/hooks/pre-receive`):
+
+```python
+#!/usr/bin/env python3
+import pathlib, subprocess, sys
+
+STAGE = pathlib.Path("/srv/df/ops/current_stage").read_text().strip()
+ROOT_FILES = {"README.md", "FACTORY.md", "LICENSE", "THIRD_PARTY_NOTICES", ".gitignore", ".gitattributes"}
+
+def allowed(email: str, path: str) -> bool:
+    if email == "coordinator@factory.invalid":
+        return path in ROOT_FILES
+    prefix = f"stage-{STAGE}/"
+    if not path.startswith(prefix):
+        return False  # Prior stages, mandates/, room-*.json, usage.json are immutable
+    sub = path[len(prefix):]
+    if email == "verifier@factory.invalid":
+        return sub.startswith("verification/")
+    if email == "optimizer@factory.invalid":
+        return sub.startswith("policy/") or sub.startswith("bench/")
+    if email == "implementer@factory.invalid":
+        return not (sub.startswith("verification/") or sub.startswith("policy/") or sub.startswith("bench/"))
+    return False
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+for line in sys.stdin:
+    old, new, ref = line.split()
+    if ref != "refs/heads/main":
+        sys.exit("reject: only refs/heads/main is writable")
+    # Reject non-fast-forward updates and history rewrites
+    if old != "0" * 40 and subprocess.call(["git", "merge-base", "--is-ancestor", old, new]) != 0:
+        sys.exit("reject: non-fast-forward push; run git pull --rebase")
+    rev_range = new if old == "0" * 40 else f"{old}..{new}"
+    commits = git("rev-list", "--reverse", rev_range).splitlines()
+    emails = set()
+    for c in commits:
+        if len(git("show", "-s", "--format=%P", c).split()) > 1:
+            sys.exit(f"reject: merge commit {c[:7]} disallowed; use linear rebase")
+        email = git("show", "-s", "--format=%ae", c)
+        emails.add(email)
+        if len(emails) > 1:
+            sys.exit("reject: mixed seat authors in a single push")
+        changed = git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root", c).splitlines()
+        for p in changed:
+            if not allowed(email, p):
+                sys.exit(f"reject: {email} cannot modify {p} during stage-{STAGE}")
+```
+
+#### 8.4 Shared Operational Wrappers (`/srv/df/ops/`)
+
+1. **Contention serializer (`/srv/df/ops/heavy`)** — serializes heavy tests, full-volume loads, and benchmarks without blocking turns (exit `75` tells the caller to pivot to lightweight work and hand off):
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+LOCKFILE="/srv/df/locks/heavy.lock"
+exec 9>"$LOCKFILE"
+if ! flock -n 9; then
+  echo "busy" >&2
+  exit 75
+fi
+exec timeout --kill-after=30 900 "$@"
+```
+
+*(For repeatable tail-latency benchmarks, run the service under `taskset -c 0-1` and the load generator under `taskset -c 2-3` inside `/srv/df/ops/heavy`.)*
+
+2. **Cross-stage owned-file copier (`/srv/df/ops/archive-stage`)** — copies each seat's own tracked files from `stage-(N-1)/` into `stage-N/` preserving exact blob bytes so `git log --numstat` separates unchanged carryover from new work:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+N="${1:?usage: archive-stage <stage_number>}"
+PREV=$((N - 1))
+EMAIL="$(git config user.email)"
+mapfile -t FILES < <(git ls-files "stage-${PREV}/")
+COPIED=0
+for src in "${FILES[@]}"; do
+  sub="${src#stage-${PREV}/}"
+  case "$EMAIL" in
+    verifier@factory.invalid)    [[ "$sub" == verification/* ]] || continue ;;
+    optimizer@factory.invalid)   [[ "$sub" == policy/* || "$sub" == bench/* ]] || continue ;;
+    implementer@factory.invalid) [[ "$sub" == verification/* || "$sub" == policy/* || "$sub" == bench/* ]] && continue ;;
+    *) echo "seat ${EMAIL} does not copy stage directories" >&2; exit 2 ;;
+  esac
+  dst="stage-${N}/${sub}"
+  mkdir -p "$(dirname "$dst")"
+  cp -p "$src" "$dst"
+  COPIED=$((COPIED + 1))
+done
+echo "Copied ${COPIED} files from stage-${PREV}/ to stage-${N}/."
+echo "Next: git add stage-${N}/ && git commit -m 'copy(stage-${N}): from stage-${PREV}, unchanged' && git push"
+```
+
+3. **Sanitized credential scanner (`/srv/df/ops/scan-secrets`)** — loads the official harness credential patterns exported by the operator into `/srv/df/ops/secret-patterns.json` and reports strictly `OK` or `FAIL <path>:<line>` without echoing matched values.
+
+#### 8.5 Band Desktop Seat Binding & Stage Execution Loop
+
+1. **Configure 4 seats in Band Desktop** (`v0.6.3`), each pointing to its own working directory (`/srv/df/workspace/seats/<seat>`), isolated CLI config env (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`), and mandate file (`mandates/<seat>.md`):
+   - `@coordinator` → Claude Code (`claude-sonnet-5-5`)
+   - `@implementer` → Codex (`gpt-6-luna`)
+   - `@verifier` → Claude Code (`claude-sonnet-5-5`)
+   - `@optimizer` → Claude Code (`claude-opus-5-5`)
+2. **Stage-by-stage autonomous loop** (repeat for Stage `N = 1..4`):
+   - Operator writes `N` to `/srv/df/ops/current_stage` and stages read-only (`0444`) authorized files into `/srv/df/released/stage-N/`.
+   - Operator creates a fresh Band room (`Room N`) containing all 4 seats and sends **one** initial dispatch naming only the active stage number, `/srv/df/released/stage-N/spec.md`, and `/srv/df/workspace/seats/<seat>`.
+   - Seats run autonomously until `@coordinator` posts the stage seal with the exact integrated commit SHA and measured evidence.
+   - Operator exports the unmodified full room log from Band (`room-N.json`) before advancing to Stage `N + 1`.
+3. **Final operator packaging & official verification** (performed in `/srv/df/workspace/delivery` after Stage 4 seals, with zero edits to `stage-1/`..`stage-4/` or `mandates/`):
+
+```bash
+# Collect token accounting across all seat sessions under /srv/df/workspace
+python -m harness usage --workspace /srv/df/workspace --out usage.json
+
+# Verify offline submission gates (Gates 1, 2, and mandate/credential portion of Gate 4)
+python -m harness check --track exposure /srv/df/workspace/delivery
+
+# Verify every sealed stage end-to-end in isolated Docker (no outbound egress)
+python -m harness run --track exposure --repo /srv/df/workspace/delivery --mode isolated --all
+```

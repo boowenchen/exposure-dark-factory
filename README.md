@@ -1,10 +1,23 @@
 # Exposure Factory
 
-**Track:** Exposure
+- **Team:** Boowen Solo Lab (Boowen Chen)
+- **Track:** Exposure
+- **Autonomous Delivery:** 4/4 stages sealed in isolated Docker (`highest_contiguous: 4`, `32/32` shipped preview checks PASS, `0` manual edits to `stage-1/`..`stage-4/` or `mandates/`); 4 Band rooms (`8,890` raw records, `322` agent messages, `60,556.4 s` total measured room span including one 16m59s quota pause).
 
 Autonomous multi-agent build of **Exposure**, a backend service that tracks which software an
 organization's deployments run, which published advisories that software is exposed to, and
 which upgrades to make each day within available maintenance slots.
+
+## How to Read This Repository
+
+| Start Here | What It Proves |
+|---|---|
+| [`mandates/`](mandates/) | Generic, track-agnostic role mandates for all 4 seats (`coordinator.md`, `implementer.md`, `verifier.md`, `optimizer.md`) |
+| [`FACTORY.md` — Autonomous Records](FACTORY.md#stage-1) | Factory-authored Stage 1 / Stage 3 / Stage 4 architecture, rulings, defect recoveries, measured results, and plain limitations (preserved byte-for-byte) |
+| [`FACTORY.md` — Operator Appendix (§§1–7)](FACTORY.md#operator-delivery--official-verification-appendix) | Stage 2 provenance, sealed commit table, room/usage SHA-256 checksums, token & spend accounting (`usage.json`), isolated Docker harness results, and zero-manual-edit proof |
+| [`FACTORY.md` — §8 Reproducible Factory Bootstrap Guide](FACTORY.md#8-reproducible-factory-bootstrap-guide) | Step-by-step instructions and reference scripts to stand up the identical 4-seat Dark Factory from scratch on a clean host |
+| `room-1.json` .. `room-4.json` & `usage.json` | Unmodified Band full-session exports and 16-session / 3-model token accounting |
+| `stage-1/` .. `stage-4/` | Sealed, independently buildable Go services (`FROM scratch`, `CGO_ENABLED=0`, `GOPROXY=off`) with `RUN.md`, `policy/`, `bench/`, and black-box `verification/` |
 
 ## Repository Contents
 
